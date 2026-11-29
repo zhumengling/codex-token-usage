@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,33 +21,47 @@ func durationToMilliseconds(value int64) int64 {
 	return value
 }
 
-func queryTrend(ctx context.Context, db *sql.DB, since int64, window string, scope string) ([]trendPoint, error) {
+type trendCoverage struct {
+	Start     string `json:"start,omitempty"`
+	End       string `json:"end,omitempty"`
+	Truncated bool   `json:"truncated"`
+}
+
+func queryTrend(ctx context.Context, db *sql.DB, since int64, window string, scope string) ([]trendPoint, trendCoverage, error) {
 	format := "%Y-%m-%d %H:00"
 	if window == "7d" || window == "30d" || window == "all" {
 		format = "%Y-%m-%d"
 	}
 	rows, err := db.QueryContext(ctx, `
 SELECT strftime(?, requested_at, 'unixepoch', 'localtime') AS bucket,
-COUNT(*), COALESCE(SUM(failed),0), COALESCE(SUM(CASE WHEN status_code=429 THEN 1 ELSE 0 END),0),
+COALESCE(SUM(request_count),0), COALESCE(SUM(failed*request_count),0), COALESCE(SUM(CASE WHEN status_code=429 THEN request_count ELSE 0 END),0),
 COALESCE(SUM(total_tokens),0), COALESCE(SUM(output_tokens),0)
-FROM usage_events
+FROM usage_reporting
 WHERE requested_at >= ? AND `+usageScopeSQL(scope)+`
 GROUP BY bucket
-ORDER BY bucket ASC
-LIMIT 240`, format, since)
+ORDER BY bucket DESC
+LIMIT 241`, format, since)
 	if err != nil {
-		return nil, err
+		return nil, trendCoverage{}, err
 	}
 	defer rows.Close()
 	var out []trendPoint
 	for rows.Next() {
 		var r trendPoint
 		if err := rows.Scan(&r.Bucket, &r.Requests, &r.Failed, &r.RateLimited, &r.TotalTokens, &r.OutputTokens); err != nil {
-			return nil, err
+			return nil, trendCoverage{}, err
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	coverage := trendCoverage{Truncated: len(out) > 240}
+	if coverage.Truncated {
+		out = out[:240]
+	}
+	slices.Reverse(out)
+	if len(out) > 0 {
+		coverage.Start, coverage.End = out[0].Bucket, out[len(out)-1].Bucket
+	}
+	return out, coverage, rows.Err()
 }
 
 func queryRecent(ctx context.Context, db *sql.DB, since int64, limit int, scope string, prices map[string]modelPrice) ([]recentRow, error) {
@@ -55,10 +70,10 @@ func queryRecent(ctx context.Context, db *sql.DB, since int64, limit int, scope 
 
 func queryRecentPage(ctx context.Context, db *sql.DB, providerExpr, where string, args []any, limit, offset int, prices map[string]modelPrice) ([]recentRow, error) {
 	query := `
-SELECT requested_at, ` + providerExpr + ` AS provider_key, provider, ` + publicUsageIdentitySQL("auth_index") + `, ` + publicUsageIdentitySQL("source") + `, model, alias, reasoning_effort, service_tier,
+SELECT id, requested_at, ` + providerExpr + ` AS provider_key, provider, ` + publicUsageIdentitySQL("auth_index") + `, ` + publicUsageIdentitySQL("source") + `, model, alias, reasoning_effort, service_tier,
 latency_ms, ttft_ms, status_code, failed, total_tokens, input_tokens, output_tokens, reasoning_tokens,
-cached_tokens, cache_read_tokens, cache_creation_tokens
-FROM usage_events
+cached_tokens, cache_read_tokens, cache_creation_tokens,coalesce(b.status,'legacy') AS bill_status,coalesce(b.cost,0) AS bill_cost
+FROM usage_events LEFT JOIN (SELECT event_id,status,cost FROM usage_bill) b ON b.event_id=id
 WHERE ` + where + `
 ORDER BY requested_at DESC, id DESC
 LIMIT ? OFFSET ?`
@@ -85,17 +100,17 @@ func queryProviderRecent(ctx context.Context, db *sql.DB, since int64, perProvid
 	}
 	providerExpr := cpaProviderSQL()
 	query := `
-SELECT requested_at, provider_key, provider, auth_index, source, model, alias, reasoning_effort, service_tier,
+SELECT id, requested_at, provider_key, provider, auth_index, source, model, alias, reasoning_effort, service_tier,
 latency_ms, ttft_ms, status_code, failed, total_tokens, input_tokens, output_tokens, reasoning_tokens,
-cached_tokens, cache_read_tokens, cache_creation_tokens
+cached_tokens, cache_read_tokens, cache_creation_tokens,bill_status,bill_cost
 FROM (
   SELECT provider_events.*,
   row_number() OVER (PARTITION BY provider_key ORDER BY requested_at DESC, id DESC) AS provider_rank
   FROM (
     SELECT id, requested_at, ` + providerExpr + ` AS provider_key, provider, ` + publicUsageIdentitySQL("auth_index") + `, ` + publicUsageIdentitySQL("source") + `, model, alias, reasoning_effort, service_tier,
     latency_ms, ttft_ms, status_code, failed, total_tokens, input_tokens, output_tokens, reasoning_tokens,
-    cached_tokens, cache_read_tokens, cache_creation_tokens
-    FROM usage_events
+    cached_tokens, cache_read_tokens, cache_creation_tokens,coalesce(b.status,'legacy') AS bill_status,coalesce(b.cost,0) AS bill_cost
+    FROM usage_events LEFT JOIN (SELECT event_id,status,cost FROM usage_bill) b ON b.event_id=id
     WHERE requested_at >= ? AND ` + usageScopeSQL("other") + `
   ) provider_events
 )
@@ -114,13 +129,14 @@ func scanRecentRows(rows *sql.Rows, prices map[string]modelPrice) ([]recentRow, 
 	var out []recentRow
 	for rows.Next() {
 		var r recentRow
+		var rowID int64
 		var ts int64
 		var failed int
 		var rawProvider string
 		if err := rows.Scan(
-			&ts, &r.Provider, &rawProvider, &r.AuthIndex, &r.Source, &r.Model, &r.Alias, &r.ReasoningEffort, &r.ServiceTier,
+			&rowID, &ts, &r.Provider, &rawProvider, &r.AuthIndex, &r.Source, &r.Model, &r.Alias, &r.ReasoningEffort, &r.ServiceTier,
 			&r.LatencyMs, &r.TTFTMs, &r.StatusCode, &failed, &r.TotalTokens, &r.InputTokens, &r.OutputTokens,
-			&r.ReasoningTokens, &r.CachedTokens, &r.CacheReadTokens, &r.CacheCreationTokens,
+			&r.ReasoningTokens, &r.CachedTokens, &r.CacheReadTokens, &r.CacheCreationTokens, &r.BillingStatus, &r.CostUSD,
 		); err != nil {
 			return nil, err
 		}
@@ -139,7 +155,12 @@ func scanRecentRows(rows *sql.Rows, prices map[string]modelPrice) ([]recentRow, 
 			CacheCreationTokens: r.CacheCreationTokens,
 			TotalTokens:         r.TotalTokens,
 		}
-		if cost, ok := costForTokens(costRow, prices); ok {
+		if r.BillingStatus != "legacy" {
+			r.CostAvailable = settled(r.BillingStatus)
+			if !r.CostAvailable {
+				r.UnpricedTokens = r.TotalTokens
+			}
+		} else if cost, ok := costForTokens(costRow, prices); ok {
 			r.CostUSD = cost
 			r.CostAvailable = true
 			if price, ok := resolveModelPrice(costRow, prices); ok {

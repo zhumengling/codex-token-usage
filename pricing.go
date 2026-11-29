@@ -6,21 +6,31 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 type modelPrice struct {
-	Prompt         float64
-	Completion     float64
-	Cache          float64
-	CacheRead      float64
-	CacheCreation  float64
-	CacheSet       bool
-	CacheReadSet   bool
-	CacheCreateSet bool
-	Priority       modelTierPrice
-	Flex           modelTierPrice
+	Schedule                    string
+	Publisher                   string
+	InputMissing, OutputMissing bool
+	Source                      string
+	Effective                   int64
+	Mode                        string
+	Media                       map[string]float64
+	Prompt                      float64
+	Completion                  float64
+	Cache                       float64
+	CacheRead                   float64
+	CacheCreation               float64
+	CacheSet                    bool
+	CacheReadSet                bool
+	CacheCreateSet              bool
+	Priority                    modelTierPrice
+	Flex                        modelTierPrice
 }
 
 type modelTierPrice struct {
@@ -35,6 +45,9 @@ type modelTierPrice struct {
 }
 
 type costTokenRow struct {
+	Status              string
+	RecordedCost        float64
+	Count               int64
 	Model               string
 	Alias               string
 	Provider            string
@@ -48,12 +61,19 @@ type costTokenRow struct {
 }
 
 type costSummary struct {
-	CostUSD        float64
-	UnpricedTokens int64
+	PendingRequests int64
+	LegacyUSD       float64
+	CostUSD         float64
+	UnpricedTokens  int64
 }
 
 func defaultModelPrices() map[string]modelPrice {
 	prices := map[string]modelPrice{
+		// Base USD / million tokens. The DeepSeek estimate uses the published peak rate.
+		"deepseek-v4.1-flash":         {Prompt: .30, Completion: 1.20, CacheRead: .006, CacheReadSet: true},
+		"deepseek-v4.1-flash-1017":    {Prompt: .30, Completion: 1.20, CacheRead: .006, CacheReadSet: true},
+		"mimo-v2.6-pro":               {Prompt: .435, Completion: .87, CacheRead: .0036, CacheReadSet: true},
+		"stealth/space-bunny-alpha":   {}, // OpenRouter's retired free preview.
 		"gpt-5.5":                     {Prompt: 5, Completion: 30, Cache: 0.50, CacheSet: true},
 		"openai/gpt-5.5":              {Prompt: 5, Completion: 30, Cache: 0.50, CacheSet: true},
 		"gpt-5.4":                     {Prompt: 2.50, Completion: 15, Cache: 0.25, CacheSet: true},
@@ -86,10 +106,27 @@ func defaultModelPrices() map[string]modelPrice {
 	return prices
 }
 
+// Published maps are immutable. The updater atomically replaces the catalog file.
+var parsedPriceFile struct {
+	sync.Mutex
+	path   string
+	info   os.FileInfo
+	prices map[string]modelPrice
+}
+
 func readModelPricesFromFile() map[string]modelPrice {
 	_ = migrateLegacyModelPriceFile()
 	globalModelPriceUpdater.ensureFresh()
 	path := modelPriceFilePath()
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+	parsedPriceFile.Lock()
+	defer parsedPriceFile.Unlock()
+	if prev := parsedPriceFile.info; prev != nil && path == parsedPriceFile.path && os.SameFile(prev, info) && prev.ModTime().Equal(info.ModTime()) && prev.Size() == info.Size() {
+		return parsedPriceFile.prices
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil
@@ -98,37 +135,80 @@ func readModelPricesFromFile() map[string]modelPrice {
 	if err := json.Unmarshal(raw, &entries); err != nil {
 		return nil
 	}
+	prices := indexCatalogPrices(entries)
+	parsedPriceFile.path, parsedPriceFile.info, parsedPriceFile.prices = path, info, prices
+	return prices
+}
+
+func indexCatalogPrices(entries map[string]map[string]any) map[string]modelPrice {
 	prices := make(map[string]modelPrice, len(entries))
-	for model, entry := range entries {
-		price, ok := modelPriceFromJSON(entry)
+	names := make([]string, 0, len(entries))
+	for name := range entries {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, model := range names {
+		entry := entries[model]
+		price, ok := catalogPrice(model, entry)
 		if !ok {
 			continue
 		}
-		registerPriceCandidate(prices, model, price)
+		// Only explicitly confirmed equivalences share a price. Keep the namespace.
+		if aliases, ok := entry["confirmed_aliases"].([]any); ok {
+			for _, v := range aliases {
+				if alias, ok := v.(string); ok && alias != "" {
+					registerPriceCandidate(prices, price.Publisher+"/"+alias, price)
+				}
+			}
+		}
 		if provider := stringFromAny(entry["litellm_provider"]); provider != "" {
 			registerPriceCandidate(prices, provider+"/"+model, price)
 		}
-		if sourceModel := firstNonEmptyString(stringFromAny(entry["source_model_id"]), stringFromAny(entry["sourceModelId"])); sourceModel != "" {
-			registerPriceCandidate(prices, sourceModel, price)
+
+	}
+	// Prefer the publisher's catalog for unqualified model IDs; reseller rates stay namespaced.
+	for _, model := range names {
+		namespace, short, ok := strings.Cut(model, "/")
+		if !ok || strings.Contains(short, "/") {
+			continue
+		}
+		switch namespace {
+		case "openai", "anthropic", "gemini", "xai", "deepseek", "xiaomi_mimo", "moonshot", "minimax", "zai":
+			if price, ok := catalogPrice(model, entries[model]); ok {
+				registerPriceCandidate(prices, short, price)
+			}
 		}
 	}
+	// Explicit prices (including administrator-supplied entries) take precedence.
+	for _, model := range names {
+		if price, ok := catalogPrice(model, entries[model]); ok {
+			prices[normalizeModelName(model)] = price
+		}
+	}
+
 	return prices
 }
 
 func modelPriceFromJSON(entry map[string]any) (modelPrice, bool) {
 	var price modelPrice
-	price.Prompt = firstPositiveFloat(
-		floatFromAny(entry["prompt"]),
-		floatFromAny(entry["prompt_price_per_1m"]),
-		floatFromAny(entry["prompt_price_per1_m"]),
-		perTokenToPerMillion(floatFromAny(entry["input_cost_per_token"])),
-	)
-	price.Completion = firstPositiveFloat(
-		floatFromAny(entry["completion"]),
-		floatFromAny(entry["completion_price_per_1m"]),
-		floatFromAny(entry["completion_price_per1_m"]),
-		perTokenToPerMillion(floatFromAny(entry["output_cost_per_token"])),
-	)
+	price.Mode = stringFromAny(entry["mode"])
+	price.Effective = parseRateDate(stringFromAny(entry["effective_from"]))
+	price.Media = mediaPrices(entry)
+	var inOK, outOK bool
+	price.Prompt, inOK = numericField(entry, "prompt", "prompt_price_per_1m", "prompt_price_per1_m")
+	if !inOK {
+		price.Prompt, inOK = numericField(entry, "input_cost_per_token")
+		price.Prompt *= 1e6
+	}
+	price.Completion, outOK = numericField(entry, "completion", "completion_price_per_1m", "completion_price_per1_m")
+	if !outOK {
+		price.Completion, outOK = numericField(entry, "output_cost_per_token")
+		price.Completion *= 1e6
+	}
+	price.InputMissing, price.OutputMissing = !inOK, !outOK
+	if (!inOK || !outOK) && len(price.Media) == 0 {
+		return modelPrice{}, false
+	}
 	if v, ok := firstPresentFloat(entry, "cache", "cache_price_per_1m", "cache_price_per1_m", "input_cost_per_token_cache_hit", "cache_read_input_token_cost"); ok {
 		if strings.Contains(detectedPriceKey(entry, "cache", "cache_price_per_1m", "cache_price_per1_m", "input_cost_per_token_cache_hit", "cache_read_input_token_cost"), "_cost") {
 			v = perTokenToPerMillion(v)
@@ -152,15 +232,20 @@ func modelPriceFromJSON(entry map[string]any) (modelPrice, bool) {
 	}
 	price.Priority = modelTierPriceFromJSON(entry, "priority")
 	price.Flex = modelTierPriceFromJSON(entry, "flex")
-	if price.Prompt <= 0 && price.Completion <= 0 {
-		return modelPrice{}, false
+	if len(price.Media) == 0 && price.Prompt <= 0 && price.Completion <= 0 {
+		// Explicit zero token rates are valid, unlike missing or non-token prices.
+		in, inOK := numericField(entry, "input_cost_per_token", "prompt")
+		out, outOK := numericField(entry, "output_cost_per_token", "completion")
+		if !inOK || !outOK || in != 0 || out != 0 || (price.Mode != "" && price.Mode != "chat" && price.Mode != "completion") {
+			return modelPrice{}, false
+		}
 	}
 	return price, true
 }
 
 func registerPriceCandidate(prices map[string]modelPrice, model string, price modelPrice) {
 	key := normalizeModelName(model)
-	key = strings.TrimPrefix(key, "openai/")
+
 	key = strings.Trim(key, "/")
 	if key == "" {
 		return
@@ -178,17 +263,18 @@ func applyCosts(ctx context.Context, db *sql.DB, since int64, totals *totalsRow,
 	rows, err := queryCostRows(ctx, db, `
 SELECT model, alias, provider, service_tier,
 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cached_tokens),0),
-COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(total_tokens),0)
-FROM usage_events
+COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(total_tokens),0),bill_status,SUM(bill_cost),SUM(request_count)
+FROM billing_reporting
 WHERE requested_at >= ? AND `+usageScopeSQL(scope)+`
-GROUP BY model, alias, provider, service_tier`, since)
+GROUP BY model, alias, provider, service_tier,bill_status`, since)
 	if err != nil {
 		return err
 	}
 	sum := summarizeCost(rows, prices)
+	totals.PendingRequests, totals.LegacyUSD = sum.PendingRequests, sum.LegacyUSD
 	totals.CostUSD = sum.CostUSD
 	totals.UnpricedTokens = sum.UnpricedTokens
-	totals.CostAvailable = costAvailable(totals.TotalTokens, sum.UnpricedTokens)
+	totals.CostAvailable = sum.PendingRequests == 0 && costAvailable(totals.TotalTokens, sum.UnpricedTokens)
 	return nil
 }
 
@@ -201,10 +287,10 @@ func applyScopedAccountCosts(ctx context.Context, db *sql.DB, since int64, accou
 SELECT COALESCE(NULLIF(auth_index,''), NULLIF(auth_id,''), 'unknown') AS account_key,
 model, alias, provider, service_tier,
 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cached_tokens),0),
-COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(total_tokens),0)
-FROM usage_events
+COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(total_tokens),0),bill_status,SUM(bill_cost),SUM(request_count)
+FROM billing_reporting
 WHERE requested_at >= ? AND `+usageScopeSQL(scope)+` AND (auth_index <> '' OR auth_id <> '' OR source <> '')
-GROUP BY account_key, model, alias, provider, service_tier`, since)
+GROUP BY account_key, model, alias, provider, service_tier,bill_status`, since)
 	if err != nil {
 		return err
 	}
@@ -215,7 +301,7 @@ GROUP BY account_key, model, alias, provider, service_tier`, since)
 		var row costTokenRow
 		if err := rows.Scan(
 			&key, &row.Model, &row.Alias, &row.Provider, &row.ServiceTier,
-			&row.InputTokens, &row.OutputTokens, &row.CachedTokens, &row.CacheReadTokens, &row.CacheCreationTokens, &row.TotalTokens,
+			&row.InputTokens, &row.OutputTokens, &row.CachedTokens, &row.CacheReadTokens, &row.CacheCreationTokens, &row.TotalTokens, &row.Status, &row.RecordedCost, &row.Count,
 		); err != nil {
 			return err
 		}
@@ -230,9 +316,10 @@ GROUP BY account_key, model, alias, provider, service_tier`, since)
 			key = normalizeAccountAlias(firstNonEmptyString(accounts[i].AuthID, accounts[i].Source))
 		}
 		sum := costs[key]
+		accounts[i].PendingRequests, accounts[i].LegacyUSD = sum.PendingRequests, sum.LegacyUSD
 		accounts[i].CostUSD = sum.CostUSD
 		accounts[i].UnpricedTokens = sum.UnpricedTokens
-		accounts[i].CostAvailable = costAvailable(accounts[i].TotalTokens, sum.UnpricedTokens)
+		accounts[i].CostAvailable = sum.PendingRequests == 0 && costAvailable(accounts[i].TotalTokens, sum.UnpricedTokens)
 	}
 	return nil
 }
@@ -241,10 +328,10 @@ func applyProviderCosts(ctx context.Context, db *sql.DB, since int64, providers 
 	rows, err := db.QueryContext(ctx, `
 SELECT `+cpaProviderSQL()+` AS provider_key, model, alias, provider, service_tier,
 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cached_tokens),0),
-COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(total_tokens),0)
-FROM usage_events
+COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(total_tokens),0),bill_status,SUM(bill_cost),SUM(request_count)
+FROM billing_reporting
 WHERE requested_at >= ? AND `+usageScopeSQL(scope)+`
-GROUP BY provider_key, model, alias, provider, service_tier`, since)
+GROUP BY provider_key, model, alias, provider, service_tier,bill_status`, since)
 	if err != nil {
 		return err
 	}
@@ -255,7 +342,7 @@ GROUP BY provider_key, model, alias, provider, service_tier`, since)
 		var row costTokenRow
 		if err := rows.Scan(
 			&key, &row.Model, &row.Alias, &row.Provider, &row.ServiceTier,
-			&row.InputTokens, &row.OutputTokens, &row.CachedTokens, &row.CacheReadTokens, &row.CacheCreationTokens, &row.TotalTokens,
+			&row.InputTokens, &row.OutputTokens, &row.CachedTokens, &row.CacheReadTokens, &row.CacheCreationTokens, &row.TotalTokens, &row.Status, &row.RecordedCost, &row.Count,
 		); err != nil {
 			return err
 		}
@@ -266,9 +353,10 @@ GROUP BY provider_key, model, alias, provider, service_tier`, since)
 	}
 	for i := range providers {
 		sum := costs[normalizeAccountAlias(providers[i].Provider)]
+		providers[i].PendingRequests, providers[i].LegacyUSD = sum.PendingRequests, sum.LegacyUSD
 		providers[i].CostUSD = sum.CostUSD
 		providers[i].UnpricedTokens = sum.UnpricedTokens
-		providers[i].CostAvailable = costAvailable(providers[i].TotalTokens, sum.UnpricedTokens)
+		providers[i].CostAvailable = sum.PendingRequests == 0 && costAvailable(providers[i].TotalTokens, sum.UnpricedTokens)
 	}
 	return nil
 }
@@ -278,12 +366,12 @@ func applyKeySummaryCosts(ctx context.Context, db *sql.DB, since int64, keys []k
 		return nil
 	}
 	rows, err := db.QueryContext(ctx, `
-SELECT api_key, `+keyProtocolSQL()+` AS protocol_key, model, alias, `+cpaProviderSQL()+` AS provider_key, service_tier,
+SELECT api_key, `+keyProtocolSQL()+` AS protocol_key, model, alias, provider, service_tier,
 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cached_tokens),0),
-COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(total_tokens),0)
-FROM usage_events
+COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(total_tokens),0),bill_status,SUM(bill_cost),SUM(request_count)
+FROM billing_reporting
 WHERE requested_at >= ? AND api_key <> ''
-GROUP BY api_key, protocol_key, model, alias, provider_key, service_tier`, since)
+GROUP BY api_key, protocol_key, model, alias, provider, service_tier,bill_status`, since)
 	if err != nil {
 		return err
 	}
@@ -294,7 +382,7 @@ GROUP BY api_key, protocol_key, model, alias, provider_key, service_tier`, since
 		var row costTokenRow
 		if err := rows.Scan(
 			&rawKey, &protocol, &row.Model, &row.Alias, &row.Provider, &row.ServiceTier,
-			&row.InputTokens, &row.OutputTokens, &row.CachedTokens, &row.CacheReadTokens, &row.CacheCreationTokens, &row.TotalTokens,
+			&row.InputTokens, &row.OutputTokens, &row.CachedTokens, &row.CacheReadTokens, &row.CacheCreationTokens, &row.TotalTokens, &row.Status, &row.RecordedCost, &row.Count,
 		); err != nil {
 			return err
 		}
@@ -305,35 +393,37 @@ GROUP BY api_key, protocol_key, model, alias, provider_key, service_tier`, since
 	}
 	for i := range keys {
 		sum := costs[keySummaryGroupKey(keys[i].RawKeyID, keys[i].Protocol)]
+		keys[i].PendingRequests, keys[i].LegacyUSD = sum.PendingRequests, sum.LegacyUSD
 		keys[i].CostUSD = sum.CostUSD
 		keys[i].UnpricedTokens = sum.UnpricedTokens
-		keys[i].CostAvailable = costAvailable(keys[i].TotalTokens, sum.UnpricedTokens)
+		keys[i].CostAvailable = sum.PendingRequests == 0 && costAvailable(keys[i].TotalTokens, sum.UnpricedTokens)
 	}
 	return nil
 }
 
 func applyModelCosts(ctx context.Context, db *sql.DB, since int64, models []modelRow, prices map[string]modelPrice, scope string) error {
 	rows, err := db.QueryContext(ctx, `
-SELECT model, alias, `+cpaProviderSQL()+` AS provider_key, service_tier,
+SELECT model, alias, `+cpaProviderSQL()+` AS provider_key, provider, service_tier,
 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cached_tokens),0),
-COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(total_tokens),0)
-FROM usage_events
+COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(total_tokens),0),bill_status,SUM(bill_cost),SUM(request_count)
+FROM billing_reporting
 WHERE requested_at >= ? AND `+usageScopeSQL(scope)+`
-GROUP BY model, alias, provider_key, service_tier`, since)
+GROUP BY model, alias, provider_key, provider, service_tier,bill_status`, since)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	costs := map[string]costSummary{}
 	for rows.Next() {
+		var endpoint string
 		var row costTokenRow
 		if err := rows.Scan(
-			&row.Model, &row.Alias, &row.Provider, &row.ServiceTier,
-			&row.InputTokens, &row.OutputTokens, &row.CachedTokens, &row.CacheReadTokens, &row.CacheCreationTokens, &row.TotalTokens,
+			&row.Model, &row.Alias, &endpoint, &row.Provider, &row.ServiceTier,
+			&row.InputTokens, &row.OutputTokens, &row.CachedTokens, &row.CacheReadTokens, &row.CacheCreationTokens, &row.TotalTokens, &row.Status, &row.RecordedCost, &row.Count,
 		); err != nil {
 			return err
 		}
-		addCostSummary(costs, modelCostKey(row.Model, row.Alias, row.Provider), row, prices)
+		addCostSummary(costs, modelCostKey(row.Model, row.Alias, endpoint), row, prices)
 	}
 	if err := rows.Err(); err != nil {
 		return err
@@ -343,6 +433,13 @@ GROUP BY model, alias, provider_key, service_tier`, since)
 		models[i].CostUSD = sum.CostUSD
 		models[i].UnpricedTokens = sum.UnpricedTokens
 		models[i].CostAvailable = costAvailable(models[i].TotalTokens, sum.UnpricedTokens)
+		endpoint := models[i].Provider
+		if scope == "codex" || scope == "xai" {
+			endpoint = "pool:" + scope
+		}
+		if err := displayModelPrice(ctx, db, &models[i], endpoint, sum); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -358,7 +455,7 @@ func queryCostRows(ctx context.Context, db *sql.DB, query string, args ...any) (
 		var row costTokenRow
 		if err := rows.Scan(
 			&row.Model, &row.Alias, &row.Provider, &row.ServiceTier,
-			&row.InputTokens, &row.OutputTokens, &row.CachedTokens, &row.CacheReadTokens, &row.CacheCreationTokens, &row.TotalTokens,
+			&row.InputTokens, &row.OutputTokens, &row.CachedTokens, &row.CacheReadTokens, &row.CacheCreationTokens, &row.TotalTokens, &row.Status, &row.RecordedCost, &row.Count,
 		); err != nil {
 			return nil, err
 		}
@@ -382,21 +479,41 @@ func addCostSummary(costs map[string]costSummary, key string, row costTokenRow, 
 }
 
 func addCost(sum *costSummary, row costTokenRow, prices map[string]modelPrice) {
+	if row.Status == "priced" || row.Status == "free" || row.Status == "legacy_priced" {
+		sum.CostUSD += row.RecordedCost
+		if row.Status == "legacy_priced" {
+			sum.LegacyUSD += row.RecordedCost
+		}
+		return
+	}
+	if row.Status == "pending" || row.Status == "missing_usage" || row.Status == "legacy_pending" {
+		sum.PendingRequests += row.Count
+		sum.UnpricedTokens += row.TotalTokens
+		return
+	}
 	cost, ok := costForTokens(row, prices)
 	if !ok {
+		sum.PendingRequests += row.Count
 		if usageTokenInputRequiresPricing(row) {
 			sum.UnpricedTokens += row.TotalTokens
 		}
 		return
 	}
 	sum.CostUSD += cost
+	sum.LegacyUSD += cost
 }
 
 func costForTokens(row costTokenRow, prices map[string]modelPrice) (float64, bool) {
-	price, ok := resolveModelPrice(row, prices)
+	price, ok := legacyModelPrice(row, prices)
 	if !ok {
 		return 0, false
 	}
+	if len(price.Media) > 0 {
+		return 0, false
+	}
+	return priceTokenCost(row, effectiveModelPriceForServiceTier(price, row.Model, row.ServiceTier)), true
+}
+func priceTokenCost(row costTokenRow, price modelPrice) float64 {
 	inputTokens := maxInt64(row.InputTokens, 0)
 	outputTokens := maxInt64(row.OutputTokens, 0)
 	cache := normalizeCacheTokens(row.CachedTokens, row.CacheReadTokens, row.CacheCreationTokens)
@@ -404,97 +521,29 @@ func costForTokens(row costTokenRow, prices map[string]modelPrice) (float64, boo
 	if cacheTokensIncludedInInput(row.Provider, row.Model, row.TotalTokens, inputTokens, outputTokens, cache) {
 		promptTokens = maxInt64(inputTokens-cache.Total, 0)
 	}
-	price = effectiveModelPriceForServiceTier(price, row.Model, row.ServiceTier)
 	cacheReadPrice := effectiveCacheReadPrice(price)
 	cacheCreationPrice := effectiveCacheCreationPrice(price)
 	cost := float64(promptTokens)*price.Prompt/1_000_000.0 +
 		float64(outputTokens)*price.Completion/1_000_000.0 +
 		float64(cache.Read)*cacheReadPrice/1_000_000.0 +
 		float64(cache.Creation)*cacheCreationPrice/1_000_000.0
-	return cost, true
+	return cost
 }
 
 func resolveModelPrice(row costTokenRow, prices map[string]modelPrice) (modelPrice, bool) {
-	for _, name := range []string{row.Provider + "/" + row.Model, row.Provider + "/" + row.Alias, row.Model, row.Alias} {
-		for _, candidate := range priceNameCandidates(name) {
-			if price, ok := prices[candidate]; ok {
-				return price, true
-			}
-		}
+	key := normalizeModelName(row.Model)
+	if key == "" {
+		return modelPrice{}, false
 	}
-	return modelPrice{}, false
+	if price, ok := prices[normalizeModelName(row.Provider)+"/"+key]; ok {
+		return price, true
+	}
+	p, ok := prices[key]
+	return p, ok
 }
 
 func normalizeModelName(value string) string {
 	return strings.ToLower(strings.TrimSpace(value))
-}
-
-func priceNameCandidates(value string) []string {
-	key := normalizeModelName(value)
-	if key == "" {
-		return nil
-	}
-	key = strings.TrimPrefix(key, "openai/")
-	seen := map[string]bool{}
-	var out []string
-	add := func(candidate string) {
-		candidate = normalizeModelName(candidate)
-		candidate = strings.Trim(candidate, "/")
-		if candidate == "" || seen[candidate] {
-			return
-		}
-		seen[candidate] = true
-		out = append(out, candidate)
-	}
-	add(key)
-	if strings.HasSuffix(key, " openai") {
-		add(strings.TrimSpace(strings.TrimSuffix(key, " openai")))
-	}
-	parts := strings.Split(key, "/")
-	for i := 1; i < len(parts); i++ {
-		add(strings.Join(parts[i:], "/"))
-	}
-	if len(parts) > 0 {
-		add(parts[len(parts)-1])
-	}
-	for _, candidate := range append([]string(nil), out...) {
-		for _, stripped := range stripDateSuffixCandidates(candidate) {
-			add(stripped)
-		}
-	}
-	if i := strings.LastIndex(key, ":"); i > 0 {
-		add(key[:i])
-	}
-	return out
-}
-
-func stripDateSuffixCandidates(value string) []string {
-	var out []string
-	current := value
-	for {
-		i := strings.LastIndex(current, "-")
-		if i <= 0 || i == len(current)-1 {
-			return out
-		}
-		suffix := current[i+1:]
-		if len(suffix) < 4 || !allDigits(suffix) {
-			return out
-		}
-		current = current[:i]
-		out = append(out, current)
-	}
-}
-
-func allDigits(value string) bool {
-	if value == "" {
-		return false
-	}
-	for _, r := range value {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 func modelCostKey(model, alias, provider string) string {
@@ -700,4 +749,100 @@ func maxInt64(value, floor int64) int64 {
 		return floor
 	}
 	return value
+}
+
+type modelRates struct {
+	Schedule  string  `json:"schedule,omitempty"`
+	Media     bool    `json:"media,omitempty"`
+	Input     float64 `json:"input"`
+	Output    float64 `json:"output"`
+	CacheRead float64 `json:"cache_read"`
+}
+
+func displayModelPrice(ctx context.Context, db *sql.DB, row *modelRow, endpoint string, sum costSummary) error {
+	row.PendingRequests, row.LegacyUSD, row.Endpoint = sum.PendingRequests, sum.LegacyUSD, endpoint
+	route, _ := detailRoute(endpoint, row.pricingProvider)
+	var status, usedRoute string
+	err := db.QueryRowContext(ctx, "SELECT route,status FROM usage_bill WHERE endpoint=? AND model=? ORDER BY at DESC LIMIT 1", endpoint, normalizeModelName(row.Model)).Scan(&usedRoute, &status)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if err == nil {
+		route = usedRoute
+	}
+	var raw, binding string
+	err = db.QueryRowContext(ctx, "SELECT price,binding FROM rate_versions WHERE endpoint=? AND model=? AND contract=1 AND starts<=unixepoch() ORDER BY starts DESC LIMIT 1", endpoint, normalizeModelName(row.Model)).Scan(&raw, &binding)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	model := row.Model
+	if binding != "" {
+		model = binding
+	}
+	p, ok := exactQuote(readModelPricesFromFile(), route, model)
+	if ok && p.Effective > time.Now().Unix() {
+		ok = false
+	}
+	if err == nil && binding == "" {
+		if err = json.Unmarshal([]byte(raw), &p); err != nil {
+			return err
+		}
+		ok = true
+	}
+	row.PriceStatus = "pending"
+	if ok {
+		row.Rates = &modelRates{Schedule: p.Schedule, Media: len(p.Media) > 0, Input: p.Prompt, Output: p.Completion, CacheRead: effectiveCacheReadPrice(p)}
+		row.PriceStatus = "priced"
+		if p.Prompt == 0 && p.Completion == 0 && len(p.Media) == 0 {
+			row.PriceStatus = "free"
+		}
+	}
+	if status == "missing_usage" || (status == "pending" && sum.PendingRequests > 0) {
+		row.PriceStatus = status
+	}
+	row.CostAvailable = sum.PendingRequests == 0 && row.Requests > 0
+	return nil
+}
+
+func legacyModelPrice(row costTokenRow, prices map[string]modelPrice) (modelPrice, bool) {
+	key := normalizeModelName(firstNonEmptyString(row.Model, row.Alias))
+	name := key
+	candidates := []string{name}
+	for tail := name; strings.Contains(tail, "/"); {
+		_, tail, _ = strings.Cut(tail, "/")
+		candidates = append(candidates, tail)
+	}
+	for _, v := range candidates {
+		row.Model = v
+		if p, ok := resolveModelPrice(row, prices); ok {
+			return p, true
+		}
+	}
+	for _, v := range candidates {
+		if len(v) > 11 {
+			if _, err := time.Parse("2006-01-02", v[len(v)-10:]); err == nil && v[len(v)-11] == '-' {
+				row.Model = v[:len(v)-11]
+				if p, ok := resolveModelPrice(row, prices); ok {
+					return p, true
+				}
+			}
+		}
+		base, suffix, ok := splitLastDash(v)
+		if ok && len(suffix) >= 4 {
+			if _, err := strconv.ParseUint(suffix, 10, 64); err == nil {
+				row.Model = base
+				if p, ok := resolveModelPrice(row, prices); ok {
+					return p, true
+				}
+			}
+		}
+	}
+	return modelPrice{}, false
+}
+func splitLastDash(s string) (string, string, bool) {
+	i := strings.LastIndexByte(s, '-')
+	if i < 0 {
+		return "", "", false
+	}
+	return s[:i], s[i+1:], true
 }

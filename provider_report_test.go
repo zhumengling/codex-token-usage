@@ -26,7 +26,7 @@ func TestProviderReportFiltersBeforePagination(t *testing.T) {
 		t.Fatalf("expected two configured providers, got %d", len(entries))
 	}
 	ctx, usageStore := context.Background(), newTestStore(t)
-	now := time.Now().Truncate(time.Second)
+	now := time.Date(2025, 11, 29, 12, 15, 0, 0, time.Local)
 	for index := 0; index < 31; index++ {
 		event := usageRecord{Provider: "codex", AuthType: "apikey", AuthID: entries[0].AuthID,
 			RequestedAt: now.Add(-2*time.Hour + time.Duration(index)*time.Second), Model: "model-" + string(rune('A'+index%21)),

@@ -265,6 +265,12 @@ plugins:
 	if body, code, err := request(http.MethodGet, "/v0/management/plugins/codex-token-usage/export?window=24h&type=providers&format=csv", managementSecret, ""); err != nil || code != http.StatusOK || !strings.Contains(string(body), "primary_used_percent") {
 		t.Fatalf("provider CSV export: status=%d, err=%v", code, err)
 	}
+	// Reach the five-request threshold for a real provider alert on the dashboard.
+	for i := 0; i < 3; i++ {
+		if body, code, err := request(http.MethodPost, "/v1/responses", accessSecret, `{"model":"fixture-a","input":"alert fixture"}`); err != nil || code != http.StatusOK {
+			t.Fatalf("alert fixture status=%d err=%v body=%s", code, err, body)
+		}
+	}
 	firstStatus.Store(http.StatusTooManyRequests)
 	secondStatus.Store(http.StatusPaymentRequired)
 	for _, failure := range []struct {
@@ -277,16 +283,19 @@ plugins:
 		}
 	}
 	waitFor("supplier failure ingestion", func() bool {
-		return loadSummary() && summary.Totals.Requests == 4 && summary.Totals.Failed == 2 && summary.Totals.RateLimited == 1
+		return loadSummary() && summary.Totals.Requests == 7 && summary.Totals.Failed == 2 && summary.Totals.RateLimited == 1
 	})
 	if snapshot := summary.Quotas[0].Primary; snapshot == nil || snapshot.UsedPercent != 0 || summary.Quotas[1].Primary != nil {
 		t.Fatal("upstream failures without quota headers changed the quota observations")
 	}
-	for _, fixture := range []struct{ provider, status string }{{first.Provider, "429"}, {second.Provider, "402"}} {
+	for _, fixture := range []struct {
+		provider, status string
+		successes        int64
+	}{{first.Provider, "429", 4}, {second.Provider, "402", 1}} {
 		raw, code, err := request(http.MethodGet, reportPath+url.QueryEscape(fixture.provider), managementSecret, "")
 		var report providerReport
 		if err != nil || code != http.StatusOK || json.Unmarshal(raw, &report) != nil || report.Provider != fixture.provider ||
-			report.Totals.Requests != 2 || report.Totals.TotalTokens != 13 || report.Statuses[fixture.status] != 1 || report.Statuses["ok"] != 1 || len(report.Recent) != 2 {
+			report.Totals.Requests != fixture.successes+1 || report.Totals.TotalTokens != 13*fixture.successes || report.Statuses[fixture.status] != 1 || report.Statuses["ok"] != fixture.successes || int64(len(report.Recent)) != fixture.successes+1 {
 			t.Fatalf("provider report for %s: status=%d, err=%v, body=%s", fixture.provider, code, err, raw)
 		}
 	}

@@ -15,7 +15,16 @@ import (
 
 const unmatchedCodexProvider = "Unidentified Codex endpoint"
 
+type overviewEndpoint struct {
+	Label      string
+	Name       string
+	Credential providerConfigEntry
+	Disabled   bool
+	Member     string
+}
+
 type providerConfigEntry struct {
+	BaseURL   string
 	Name      string
 	Provider  string
 	APIKey    string
@@ -41,6 +50,7 @@ type providerConnectionPool struct {
 }
 
 type providerConfigInventory struct {
+	modules  []overviewEndpoint
 	entries  []providerConfigEntry
 	status   string
 	revision string
@@ -122,7 +132,7 @@ func parseProviderInventory(raw []byte) providerConfigInventory {
 		{"gemini-api-key", "gemini", "Gemini"}, {"antigravity-api-key", "", "Antigravity"},
 		{"antigravity-oauth", "", "Antigravity"}, {"anthropic-oauth", "", "Claude"},
 		{"vertex-api-key", "vertex", "Vertex"}, {"interactions-api-key", "interactions", "Gemini Interactions"},
-		{"meta-api-key", "meta", "Meta"}, {"codex-api-key", "codex", "Codex"},
+		{"xai-api-key", "xai", "xAI"}, {"meta-api-key", "meta", "Meta"}, {"codex-api-key", "codex", "Codex"},
 	}
 	seen := map[string]bool{normalizeAccountAlias(unmatchedCodexProvider): true}
 	authIDs := map[string]int{}
@@ -141,26 +151,71 @@ func parseProviderInventory(raw []byte) providerConfigInventory {
 		for _, item := range items {
 			item.BaseURL = strings.TrimSpace(item.BaseURL)
 			item.APIKey = strings.TrimSpace(item.APIKey)
-			if item.Disabled || (group.provider == "Codex" && item.BaseURL == "") {
+			if group.provider == "Codex" && item.BaseURL == "" {
 				continue
 			}
-			entry := providerConfigEntry{Provider: group.provider, APIKey: item.APIKey}
+			entry := providerConfigEntry{Provider: group.provider, APIKey: item.APIKey, BaseURL: item.BaseURL}
 			name := providerConfigName(group.provider, item)
+			logicalName := name
+			if item.Disabled {
+				entry.Name = logicalName
+				if group.provider == "Codex" {
+					entry.AuthID, entry.AuthIndex = codexConfigCredential(item, map[string]int{})
+				}
+				result.modules = append(result.modules, overviewEndpoint{Name: logicalName, Disabled: true, Credential: entry})
+				continue
+			}
 			if group.provider == "Codex" {
 				entry.AuthID, entry.AuthIndex = codexConfigCredential(item, authIDs)
 				for number := 2; seen[normalizeAccountAlias(name)]; number++ {
 					name = fmt.Sprintf("%s #%d", providerConfigName(group.provider, item), number)
 				}
 			}
+			entry.Name = logicalName
+			result.modules = append(result.modules, overviewEndpoint{Name: logicalName, Credential: entry, Member: name})
 			entry.Name = name
 			key := normalizeAccountAlias(name)
-			if !seen[key] {
+			if !seen[key] || entry.APIKey != "" {
 				seen[key] = true
 				result.entries = append(result.entries, entry)
 			}
 		}
 	}
+	distinguishModuleNames(result.modules)
 	return result
+}
+
+// The host identifies OpenAI-compatible traffic by the configured name.
+// Keep that name for SQL attribution and qualify other families only on collisions.
+func distinguishModuleNames(modules []overviewEndpoint) {
+	type endpoint struct{ family, name string }
+	owner := map[string]string{}
+	for _, m := range modules {
+		family := m.Credential.Provider
+		if owner[m.Name] == "" || family == "OpenAI" {
+			owner[m.Name] = family
+		}
+	}
+	assigned := map[endpoint]string{}
+	for i := range modules {
+		m := &modules[i]
+		family := m.Credential.Provider
+		if owner[m.Name] == family {
+			continue
+		}
+		key := endpoint{family, m.Name}
+		id := assigned[key]
+		if id == "" {
+			base := m.Name + " · " + family
+			id = base
+			for n := 2; owner[id] != ""; n++ {
+				id = fmt.Sprintf("%s #%d", base, n)
+			}
+			assigned[key] = id
+			owner[id] = family
+		}
+		m.Label, m.Name, m.Credential.Name = m.Name, id, id
+	}
 }
 
 func expandProviderGroups(block yaml.Node, openAICompatible bool) ([]providerConfigItem, error) {
@@ -179,7 +234,7 @@ func expandProviderGroups(block yaml.Node, openAICompatible bool) ([]providerCon
 	}
 	var items []providerConfigItem
 	for _, group := range groups {
-		if openAICompatible {
+		if openAICompatible || len(group.Keys) == 0 {
 			items = append(items, group.providerConfigItem)
 			continue
 		}

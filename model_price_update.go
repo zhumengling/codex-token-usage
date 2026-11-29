@@ -31,10 +31,13 @@ type modelPriceUpdateState struct {
 }
 
 type modelPriceUpdateManager struct {
-	mu     sync.Mutex
-	cfg    pluginConfig
-	cancel context.CancelFunc
-	state  modelPriceUpdateState
+	mu          sync.Mutex
+	ctx         context.Context
+	running     bool
+	lastAttempt time.Time
+	cfg         pluginConfig
+	cancel      context.CancelFunc
+	state       modelPriceUpdateState
 }
 
 func (m *modelPriceUpdateManager) configure(cfg pluginConfig) {
@@ -53,15 +56,13 @@ func (m *modelPriceUpdateManager) configure(cfg pluginConfig) {
 	if migrationErr != nil {
 		m.state.LastError = sanitizeTriggerError(migrationErr)
 	}
-	m.mu.Unlock()
-	if !cfg.ModelPriceAutoUpdateEnabled {
-		return
-	}
 	ctx, cancel := context.WithCancel(context.Background())
-	m.mu.Lock()
-	m.cancel = cancel
+	m.ctx, m.cancel = ctx, cancel
 	m.mu.Unlock()
-	go m.loop(ctx, cfg)
+	if cfg.ModelPriceAutoUpdateEnabled {
+		go m.loop(ctx, cfg)
+	}
+
 }
 
 func (m *modelPriceUpdateManager) stop() {
@@ -89,6 +90,7 @@ func (m *modelPriceUpdateManager) status() modelPriceUpdateState {
 				if entries, loaded, err := validateModelPrices(raw); err == nil {
 					state.Entries = entries
 					state.LoadedPrices = loaded
+					m.state.Entries, m.state.LoadedPrices = entries, loaded
 				}
 			}
 		}
@@ -97,17 +99,25 @@ func (m *modelPriceUpdateManager) status() modelPriceUpdateState {
 }
 
 func (m *modelPriceUpdateManager) ensureFresh() {
-	_ = migrateLegacyModelPriceFile()
+	m.schedule(false)
+}
+
+// All triggers share the same in-flight download and retry interval.
+func (m *modelPriceUpdateManager) schedule(miss bool) {
 	m.mu.Lock()
-	cfg := m.cfg
+	cfg, ctx := m.cfg, m.ctx
+	if ctx == nil || ctx.Err() != nil || !cfg.ModelPriceAutoUpdateEnabled || m.running || time.Since(m.lastAttempt) < 15*time.Minute ||
+		(!miss && modelPriceFileFresh(modelPriceFilePath(), time.Duration(cfg.ModelPriceUpdateIntervalHours)*time.Hour)) {
+		m.mu.Unlock()
+		return
+	}
+	m.running = true
+	m.lastAttempt = time.Now()
 	m.mu.Unlock()
-	if !cfg.ModelPriceAutoUpdateEnabled {
-		return
-	}
-	if modelPriceFileFresh(modelPriceFilePath(), time.Duration(cfg.ModelPriceUpdateIntervalHours)*time.Hour) {
-		return
-	}
-	go m.update(context.Background(), cfg)
+	go func() {
+		defer func() { m.mu.Lock(); m.running = false; m.mu.Unlock() }()
+		m.update(ctx, cfg)
+	}()
 }
 
 func migrateLegacyModelPriceFile() error {
@@ -152,7 +162,7 @@ func migrateLegacyModelPriceFile() error {
 }
 
 func (m *modelPriceUpdateManager) loop(ctx context.Context, cfg pluginConfig) {
-	m.update(ctx, cfg)
+	m.schedule(false)
 	ticker := time.NewTicker(time.Duration(cfg.ModelPriceUpdateIntervalHours) * time.Hour)
 	defer ticker.Stop()
 	for {
@@ -160,7 +170,7 @@ func (m *modelPriceUpdateManager) loop(ctx context.Context, cfg pluginConfig) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			m.update(ctx, cfg)
+			m.schedule(false)
 		}
 	}
 }
@@ -168,10 +178,6 @@ func (m *modelPriceUpdateManager) loop(ctx context.Context, cfg pluginConfig) {
 func (m *modelPriceUpdateManager) update(ctx context.Context, cfg pluginConfig) {
 	if cfg.ModelPriceUpdateURL == "" {
 		cfg.ModelPriceUpdateURL = defaultModelPriceURL
-	}
-	if modelPriceFileFresh(modelPriceFilePath(), time.Duration(cfg.ModelPriceUpdateIntervalHours)*time.Hour) {
-		m.recordPriceUpdateCheck("", 0, 0, false)
-		return
 	}
 	timeoutCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.ModelPriceUpdateTimeoutSeconds)*time.Second)
 	defer cancel()
@@ -184,6 +190,13 @@ func (m *modelPriceUpdateManager) update(ctx context.Context, cfg pluginConfig) 
 	m.mu.Lock()
 	m.state.FileSizeBytes = size
 	m.mu.Unlock()
+	if ctx.Err() == nil {
+		if db, _, err := globalStore.open(ctx); err == nil {
+			if err = revisitPending(ctx, db, "", ""); err != nil {
+				m.recordPriceUpdateCheck(sanitizeTriggerError(err), 0, 0, false)
+			}
+		}
+	}
 }
 
 func (m *modelPriceUpdateManager) recordPriceUpdateCheck(message string, entries, loaded int, updated bool) {
@@ -238,6 +251,10 @@ func downloadModelPrices(ctx context.Context, url, path string) (int, int, int64
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, raw, 0644); err != nil {
 		return entries, loaded, 0, err
+	}
+	if ctx.Err() != nil {
+		_ = os.Remove(tmp)
+		return entries, loaded, 0, ctx.Err()
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)

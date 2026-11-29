@@ -113,6 +113,8 @@ func queryProviderQuotas(ctx context.Context, db *sql.DB, entries []providerConf
     UNION ALL
     SELECT id, requested_at, endpoint, 2 AS slot, secondary_used_percent AS used, secondary_reset_at AS reset_at
       FROM observations WHERE secondary_used_percent BETWEEN 0 AND 100
+    UNION ALL
+    SELECT id,requested_at,` + codexProviderNameSQL(entries) + `,slot,used,reset_at FROM credential_quota_history WHERE ` + codexAPIKeyUsageSQL(entries) + `
   ), ranked AS (
     SELECT *, row_number() OVER (PARTITION BY endpoint, slot ORDER BY requested_at DESC, id DESC) AS latest
       FROM windows WHERE endpoint <> ?
@@ -146,7 +148,7 @@ func queryProviderQuotas(ctx context.Context, db *sql.DB, entries []providerConf
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	lastRows, err := db.QueryContext(ctx, "SELECT "+codexProviderNameSQL(entries)+" AS endpoint, MAX(requested_at) FROM usage_events WHERE "+codexAPIKeyUsageSQL(entries)+" GROUP BY endpoint")
+	lastRows, err := db.QueryContext(ctx, "SELECT "+codexProviderNameSQL(entries)+" AS endpoint, MAX(last_request_at) FROM usage_reporting WHERE "+codexAPIKeyUsageSQL(entries)+" GROUP BY endpoint")
 	if err != nil {
 		return nil, err
 	}

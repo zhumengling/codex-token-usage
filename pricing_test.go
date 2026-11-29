@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"math"
 	"testing"
 )
@@ -148,5 +149,54 @@ func TestCacheRateBackendUsesReadOnlyAndProviderAwareInput(t *testing.T) {
 	}
 	if got := cacheRateBackend("codex", "gpt-test", 1100, 1000, 100, 700, 600, 100); math.Abs(got-60) > 1e-12 {
 		t.Fatalf("Codex cache rate=%v, want 60", got)
+	}
+}
+
+func TestPricesRespectUpstreamIdentity(t *testing.T) {
+	entries := map[string]map[string]any{
+		"xiaomi_mimo/mimo-v2.6-pro": {"input_cost_per_token": 0.435e-6, "output_cost_per_token": 0.87e-6},
+		"gateway/mimo-v2.6-pro":     {"prompt": 9, "completion": 10},
+		"gpt-other":                 {"prompt": 2, "completion": 10},
+		"free":                      {"mode": "chat", "input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
+		"image":                     {"mode": "image_generation", "output_cost_per_image": 0.5},
+	}
+	prices := indexCatalogPrices(entries)
+	for _, tc := range []struct {
+		model, provider, alias string
+		want                   float64
+		ok                     bool
+	}{
+		{"mimo-v2.6-pro", "proxy", "gpt-other", .435, true},
+		{"mimo-v2.6-pro", "gateway", "gpt-other", 9, true},
+		{"gpt-other-2026-11-20", "proxy", "", 0, false},
+		{"unknown", "proxy", "gpt-other", 0, false},
+		{"", "proxy", "gpt-other", 0, false},
+		{"image", "proxy", "", 0, true},
+		{"free", "proxy", "", 0, true},
+	} {
+		got, ok := resolveModelPrice(costTokenRow{Model: tc.model, Provider: tc.provider, Alias: tc.alias}, prices)
+		if ok != tc.ok || math.Abs(got.Prompt-tc.want) > 1e-10 {
+			t.Fatalf("%s %s %s: got %v %v", tc.model, tc.provider, tc.alias, got, ok)
+		}
+	}
+}
+
+func TestReviewPriceUsesReportedModel(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	err := store.recordUsage(ctx, usageRecord{Model: "codex-auto-review", ResponseModel: "served", EffectiveServiceTier: "priority", Detail: usageDetail{TotalTokens: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, _, err := store.open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var model, alias, tier string
+	if err := db.QueryRow("SELECT model,alias,service_tier FROM usage_events").Scan(&model, &alias, &tier); err != nil {
+		t.Fatal(err)
+	}
+	if model != "served" || alias != "codex-auto-review" || tier != "priority" {
+		t.Fatal(model, alias, tier)
 	}
 }

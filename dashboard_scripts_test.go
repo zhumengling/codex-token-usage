@@ -29,7 +29,7 @@ func TestPoolTabSwitchReappliesLocale(t *testing.T) {
 	if start < 0 {
 		t.Fatal("switchPage function not found")
 	}
-	end := strings.Index(dashboardScripts[start:], "\nfunction providerStorageKey()")
+	end := strings.Index(dashboardScripts[start:], "\nfunction providerID(")
 	if end < 0 {
 		t.Fatal("switchPage function end not found")
 	}
@@ -41,15 +41,9 @@ func TestPoolTabSwitchReappliesLocale(t *testing.T) {
 	}
 }
 
-func TestXAITabRequiresConfiguredAccount(t *testing.T) {
-	if !strings.Contains(dashboardBody, `data-target="xai" role="tab" aria-selected="false" hidden`) {
-		t.Fatal("xAI tab must start hidden until configured credentials are loaded")
-	}
-	if !strings.Contains(dashboardScripts, `const xaiVisible=(data.xai_accounts||[]).some(r=>r.configured);`) {
-		t.Fatal("xAI tab visibility must depend on configured xAI auth accounts")
-	}
-	if !strings.Contains(dashboardScripts, `if(!xaiVisible&&activePage==='xai')activePage='codex';`) {
-		t.Fatal("removed xAI auth must return the dashboard to Codex")
+func TestDashboardStartsOnInventoryOverview(t *testing.T) {
+	if !strings.Contains(dashboardBody, `data-page="overview" class="page-on"`) || strings.Contains(dashboardBody, `data-target="codex"`) {
+		t.Fatal("home must be the only initial workspace")
 	}
 }
 
@@ -257,7 +251,8 @@ func TestEnglishLocaleTranslatesDynamicPhrasesBeforeUnits(t *testing.T) {
 	for _, marker := range []string{
 		"'账号 JSON 导入':'Import account JSON'",
 		"'窗口：':'Window: '",
-		"Object.entries(i18nEn).sort((left,right)=>right[0].length-left[0].length).forEach(pair=>exact(pair[0],pair[1]))",
+		"Object.entries(i18nEn).sort((left,right)=>right[0].length-left[0].length)",
+		"translatedPhrases.forEach(pair=>exact(pair[0],pair[1]))",
 		"'部分模型缺价格':'Some model prices missing'",
 		"'管理接口':'Management API'",
 		"'显示接入点':'Show endpoints'",

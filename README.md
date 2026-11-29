@@ -2,9 +2,20 @@
 
 CPA Token Usage is a CLIProxyAPI plugin for Codex account operation dashboards and AI provider usage analytics.
 
-Current version: `0.1.46`
+Current version: `0.1.55`
 
 The dashboard remembers a verified management key in this browser by default. Uncheck the option on shared devices or use “忘记此设备” to clear it. Same-origin scripts can read browser storage.
+
+Model rankings show the base input and output rates in USD per million tokens alongside estimated spend. The upstream model ID takes precedence over its client alias. A missing or non-token tariff is shown explicitly. Legacy DeepSeek V4.1 Flash estimates use the peak reference rate. New direct DeepSeek Flash requests use the documented UTC peak and off-peak schedule when the published tariff and holiday calendar cover the request. Historical Space Bunny Alpha usage uses its free preview rate.
+
+The home page lists account pools discovered from authentication files and AI endpoints from the current CPA configuration. Its time selector controls request statistics. Open a card for details, or use 历史用量 to inspect past traffic.
+
+## 模型计价与历史费率
+
+首页按账号厂家和接入类型分组。从模型排行点击单价可查看报价来源、计价单位、生效日期和费率历史。接入点可设置带 UTC 生效日期的合同价或等价模型。相同生效日期的重复保存必须与原规则一致。
+
+升级前的用量使用升级时保存的目录估算。升级后的请求按实际模型、接入来源、服务档位及请求发生时间记录费用。目录默认每六小时更新，缺价可触发一次后台提前查询，两次下载至少间隔十五分钟。目录条目可使用 ISO 日期或 RFC 3339 时间字段 `effective_from` 指定回填起点。缺少该字段的新增报价从目录观测时间生效。显式零价、缺少报价和缺少计量数据分别展示。每张图像单价需要宿主提供张数。2026 年 DeepSeek 官方直连的 Flash 费率已覆盖中国节假日。其他年份若缺少节假日日历，工作日峰时请求会等待费率确认。
+
 
 ## Features
 
@@ -186,6 +197,12 @@ CPA_MODEL_PRICE_FILE=/path/to/model_prices.json
 
 `CPA_TOKEN_USAGE_DIR` overrides the shared plugin data directory used by both `usage.db` and, unless `CPA_MODEL_PRICE_FILE` is set, `model_prices.cache`. The cache content is JSON, but the non-JSON extension prevents CPA from treating it as an authentication file. Existing plugin-owned `model_prices.json` files are migrated automatically. `CPA_CONFIG_PATH` (or the legacy `CPA_CONFIG_FILE`) overrides the CPA config path. Otherwise the plugin follows CPA's `-config` / `--config` process argument. Without either override, the canonical `$HOME/.cli-proxy-api/config.yaml` is preferred when present, followed by an existing `$HOME/config.yaml` or `config.yaml` in the process working directory; the final fallback remains `$HOME/.cli-proxy-api/config.yaml`.
 
+## History and recovery
+
+Request details are retained for 30 days by default. Completed local calendar days older than this threshold are grouped into daily account, provider, model, price-tier and status totals until the usage retention limit (default 90 days). Log exports show the earliest remaining request. Windows cutting through an archived day have day-level resolution. The last explicitly observed primary and secondary quota windows survive detail expiry.
+
+If SQLite repair requires replacing the database, the backup and private recovery record are kept beside the database. The dashboard shows the history break, backup location, and recovery result after restarts. New usage continues in the replacement file. For a binary rollback across the archive migration, restore a matching pre-upgrade data snapshot or use an archive-aware version to read historical totals.
+
 ## Data Safety
 
 - Access tokens, refresh tokens, id tokens, and API keys are not written to summary JSON, UI, alert output, or exports.
@@ -206,11 +223,11 @@ go test ./...
 Release assets are named in the CLIProxyAPI plugin store format:
 
 ```text
-codex-token-usage_0.1.46_linux_amd64.zip
-codex-token-usage_0.1.46_linux_arm64.zip
-codex-token-usage_0.1.46_windows_amd64.zip
-codex-token-usage_0.1.46_darwin_amd64.zip
-codex-token-usage_0.1.46_darwin_arm64.zip
+codex-token-usage_0.1.55_linux_amd64.zip
+codex-token-usage_0.1.55_linux_arm64.zip
+codex-token-usage_0.1.55_windows_amd64.zip
+codex-token-usage_0.1.55_darwin_amd64.zip
+codex-token-usage_0.1.55_darwin_arm64.zip
 checksums.txt
 ```
 

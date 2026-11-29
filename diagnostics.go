@@ -19,6 +19,8 @@ import (
 )
 
 type databaseDiagnostics struct {
+	Recovery             *databaseRecovery    `json:"recovery,omitempty"`
+	EarliestDetailAt     string               `json:"earliest_detail_at,omitempty"`
 	Ingestion            usageIngestionStatus `json:"ingestion"`
 	Path                 string               `json:"path"`
 	SizeBytes            int64                `json:"size_bytes"`
@@ -219,9 +221,9 @@ func (r *retentionCleaner) run(ctx context.Context, cfg pluginConfig) {
 	}
 	before := databaseFileSize(path)
 	now := time.Now().Unix()
-	usageCutoff := now - int64(cfg.UsageRetentionDays)*86400
+
 	triggerCutoff := now - int64(cfg.QuotaTriggerRetentionDays)*86400
-	usageDeleted, err := execDelete(ctx, db, `DELETE FROM usage_events WHERE requested_at < ?`, usageCutoff)
+	usageDeleted, err := retainUsage(ctx, db, time.Unix(now, 0), cfg.RequestDetailRetentionDays, cfg.UsageRetentionDays)
 	if err != nil {
 		r.record(err, usageDeleted, 0, before, databaseFileSize(path))
 		return
@@ -283,15 +285,17 @@ func buildDiagnostics(ctx context.Context, db *sql.DB, dbPath string, accounts [
 func queryDatabaseDiagnostics(ctx context.Context, db *sql.DB, path string) databaseDiagnostics {
 	now := time.Now().Unix()
 	out := databaseDiagnostics{
+		Recovery:         latestRecoveryStatus(path),
 		Ingestion:        globalStore.ingestion.status(),
 		Path:             path,
 		SizeBytes:        databaseFileSize(path),
-		UsageEvents:      queryCount(ctx, db, `SELECT COUNT(*) FROM usage_events`),
+		EarliestDetailAt: unixTime(queryMaxUnix(ctx, db, `SELECT COALESCE(MIN(requested_at),0) FROM usage_events`)),
+		UsageEvents:      queryCount(ctx, db, `SELECT COALESCE(SUM(request_count),0) FROM usage_reporting`),
 		QuotaTriggerRuns: queryCount(ctx, db, `SELECT COUNT(*) FROM quota_trigger_runs`),
 		AutobanRows:      queryCount(ctx, db, `SELECT COUNT(*) FROM autoban_bans`),
 		InvalidAuthRows:  queryCount(ctx, db, `SELECT COUNT(*) FROM invalid_auths`),
 	}
-	if ts := queryMaxUnix(ctx, db, `SELECT COALESCE(MAX(requested_at),0) FROM usage_events`); ts > 0 {
+	if ts := queryMaxUnix(ctx, db, `SELECT COALESCE(MAX(last_request_at),0) FROM usage_reporting`); ts > 0 {
 		out.LatestEventAt = unixTime(ts)
 		out.LatestEventAgeSecs = maxInt64(0, now-ts)
 	}
@@ -505,6 +509,9 @@ func buildAlerts(data map[string]any) []dashboardAlert {
 		}
 	}
 	if diagnostics, ok := data["diagnostics"].(diagnosticsSummary); ok {
+		if event := diagnostics.Database.Recovery; event != nil {
+			alerts = append(alerts, dashboardAlert{ID: "usage-history-break", Type: "database_recovery", Severity: "critical", Scope: "system", Message: "用量数据库出现历史断点", Detail: "历史预算、账号禁用状态和额度记录需要复核 · " + event.ChangedAt + " · " + event.Result + " · " + event.Backup, CreatedAt: event.ChangedAt, Active: true})
+		}
 		if !diagnostics.ModelPrices.Exists || diagnostics.ModelPrices.Stale || diagnostics.ModelPrices.LoadedPrices == 0 || diagnostics.ModelPrices.LastError != "" {
 			alerts = append(alerts, dashboardAlert{ID: "model-prices", Severity: "warning", Type: "model_prices", Scope: "system", Target: modelPriceCacheFileName, Message: "模型价格缓存需要检查", Detail: firstNonEmptyString(diagnostics.ModelPrices.LastError, "文件缺失、过期或没有可用价格"), CreatedAt: now, Active: true})
 		}
@@ -580,7 +587,11 @@ func handleExportWithFilters(ctx context.Context, window, kind, format string, l
 			if err != nil {
 				return logExportResult{}, err
 			}
-			records, headers, err := exportLogRecords(ctx, db, filters, defaultModelPrices())
+			prices, err := loadLegacyCatalog(ctx, db)
+			if err != nil {
+				return logExportResult{}, err
+			}
+			records, headers, err := exportLogRecords(ctx, db, filters, prices)
 			if err != nil {
 				return logExportResult{}, err
 			}
@@ -705,7 +716,12 @@ func exportLogRecords(ctx context.Context, db *sql.DB, filters logExportFilter, 
 		args = append(args, since)
 	}
 	scope := strings.ToLower(strings.TrimSpace(filters.Scope))
+	providerExpr := cpaProviderSQL()
 	switch scope {
+	case "module":
+		entries := readProviderInventory().moduleEntries()
+		providerExpr = cpaProviderSQLWithEntries(entries)
+		where = append(where, moduleScopeSQL(entries))
 	case "providers", "provider":
 		where = append(where, usageScopeSQL("other"))
 	case "xai":
@@ -713,7 +729,6 @@ func exportLogRecords(ctx context.Context, db *sql.DB, filters logExportFilter, 
 	default:
 		where = append(where, usageScopeSQL("codex"))
 	}
-	providerExpr := cpaProviderSQL()
 	if provider := strings.TrimSpace(filters.Provider); provider != "" {
 		where = append(where, providerExpr+" = ?")
 		args = append(args, provider)
@@ -745,11 +760,11 @@ func exportLogRecords(ctx context.Context, db *sql.DB, filters logExportFilter, 
 	query := `
 SELECT requested_at,
 CASE WHEN ` + usageScopeSQL("codex") + ` THEN 'codex' WHEN ` + usageScopeSQL("xai") + ` THEN 'xai' ELSE 'providers' END AS scope_key,
-` + providerExpr + ` AS provider_key,
+` + providerExpr + ` AS provider_key, provider,
 api_key, ` + publicUsageIdentitySQL("auth_id") + `, ` + publicUsageIdentitySQL("auth_index") + `, ` + publicUsageIdentitySQL("source") + `, model, alias, reasoning_effort, service_tier,
 latency_ms, ttft_ms, status_code, failed, input_tokens, output_tokens, reasoning_tokens,
-cached_tokens, cache_read_tokens, cache_creation_tokens, total_tokens
-FROM usage_events
+cached_tokens, cache_read_tokens, cache_creation_tokens, total_tokens,coalesce(b.status,'legacy'),coalesce(b.cost,0)
+FROM usage_events LEFT JOIN (SELECT event_id,status,cost FROM usage_bill) b ON b.event_id=id
 WHERE ` + strings.Join(where, " AND ") + `
 ORDER BY requested_at DESC, id DESC
 LIMIT ?`
@@ -763,24 +778,26 @@ LIMIT ?`
 		"time", "scope", "provider", "account", "api_key", "auth_id", "auth_index", "source",
 		"model", "alias", "status_code", "failed", "input_tokens", "output_tokens", "cached_tokens",
 		"cache_read_tokens", "cache_creation_tokens", "reasoning_tokens", "total_tokens", "cost_usd",
-		"latency_ms", "ttft_ms", "output_tokens_per_second", "error_summary",
+		"latency_ms", "ttft_ms", "output_tokens_per_second", "error_summary", "billing_status",
 	}
 	out := []map[string]string{}
 	for rows.Next() {
+		var billStatus string
+		var billCost float64
 		var ts int64
-		var scope, provider, apiKey, authID, authIndex, source, model, alias, reasoning, serviceTier string
+		var scope, provider, rawProvider, apiKey, authID, authIndex, source, model, alias, reasoning, serviceTier string
 		var latency, ttft, input, output, reasoningTokens, cached, cacheRead, cacheCreation, total int64
 		var status, failedInt int
 		if err := rows.Scan(
-			&ts, &scope, &provider, &apiKey, &authID, &authIndex, &source, &model, &alias, &reasoning, &serviceTier,
-			&latency, &ttft, &status, &failedInt, &input, &output, &reasoningTokens, &cached, &cacheRead, &cacheCreation, &total,
+			&ts, &scope, &provider, &rawProvider, &apiKey, &authID, &authIndex, &source, &model, &alias, &reasoning, &serviceTier,
+			&latency, &ttft, &status, &failedInt, &input, &output, &reasoningTokens, &cached, &cacheRead, &cacheCreation, &total, &billStatus, &billCost,
 		); err != nil {
 			return nil, nil, err
 		}
 		costRow := costTokenRow{
 			Model:               model,
 			Alias:               alias,
-			Provider:            provider,
+			Provider:            rawProvider,
 			ServiceTier:         serviceTier,
 			InputTokens:         input,
 			OutputTokens:        output,
@@ -789,9 +806,13 @@ LIMIT ?`
 			CacheCreationTokens: cacheCreation,
 			TotalTokens:         total,
 		}
-		cost := 0.0
-		if value, ok := costForTokens(costRow, prices); ok {
-			cost = value
+		cost := ""
+		if billStatus != "legacy" {
+			if settled(billStatus) {
+				cost = fmt.Sprintf("%.6f", billCost)
+			}
+		} else if value, ok := costForTokens(costRow, prices); ok {
+			cost = fmt.Sprintf("%.6f", value)
 		}
 		throughput := ""
 		if output > 0 {
@@ -816,26 +837,26 @@ LIMIT ?`
 			continue
 		}
 		out = append(out, map[string]string{
-			"time":                     unixTime(ts),
-			"scope":                    scope,
-			"provider":                 provider,
-			"account":                  account,
-			"api_key":                  maskExportCredential(apiKey),
-			"auth_id":                  safeExportLabel(authID),
-			"auth_index":               safeExportLabel(authIndex),
-			"source":                   safeExportLabel(source),
-			"model":                    model,
-			"alias":                    alias,
-			"status_code":              strconv.Itoa(status),
-			"failed":                   strconv.FormatBool(failed),
-			"input_tokens":             strconv.FormatInt(input, 10),
-			"output_tokens":            strconv.FormatInt(output, 10),
-			"cached_tokens":            strconv.FormatInt(cached, 10),
-			"cache_read_tokens":        strconv.FormatInt(cacheRead, 10),
-			"cache_creation_tokens":    strconv.FormatInt(cacheCreation, 10),
-			"reasoning_tokens":         strconv.FormatInt(reasoningTokens, 10),
-			"total_tokens":             strconv.FormatInt(total, 10),
-			"cost_usd":                 fmt.Sprintf("%.6f", cost),
+			"time":                  unixTime(ts),
+			"scope":                 scope,
+			"provider":              provider,
+			"account":               account,
+			"api_key":               maskExportCredential(apiKey),
+			"auth_id":               safeExportLabel(authID),
+			"auth_index":            safeExportLabel(authIndex),
+			"source":                safeExportLabel(source),
+			"model":                 model,
+			"alias":                 alias,
+			"status_code":           strconv.Itoa(status),
+			"failed":                strconv.FormatBool(failed),
+			"input_tokens":          strconv.FormatInt(input, 10),
+			"output_tokens":         strconv.FormatInt(output, 10),
+			"cached_tokens":         strconv.FormatInt(cached, 10),
+			"cache_read_tokens":     strconv.FormatInt(cacheRead, 10),
+			"cache_creation_tokens": strconv.FormatInt(cacheCreation, 10),
+			"reasoning_tokens":      strconv.FormatInt(reasoningTokens, 10),
+			"total_tokens":          strconv.FormatInt(total, 10),
+			"billing_status":        billStatus, "cost_usd": cost,
 			"latency_ms":               strconv.FormatInt(latency, 10),
 			"ttft_ms":                  strconv.FormatInt(ttft, 10),
 			"output_tokens_per_second": throughput,

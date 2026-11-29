@@ -87,7 +87,7 @@ const (
 )
 
 var (
-	pluginVersion    = "0.1.46"
+	pluginVersion    = "0.1.55"
 	pluginAuthor     = "Codex Token Usage Contributors"
 	pluginRepository = "https://github.com/zhumengling/codex-token-usage"
 )
@@ -300,26 +300,29 @@ func (e *schedulerRejectError) Error() string {
 }
 
 type usageRecord struct {
-	SelectionID     string              `json:"SelectionID"`
-	Provider        string              `json:"Provider"`
-	ExecutorType    string              `json:"ExecutorType"`
-	Model           string              `json:"Model"`
-	Alias           string              `json:"Alias"`
-	APIKey          string              `json:"APIKey"`
-	AuthID          string              `json:"AuthID"`
-	AuthIndex       string              `json:"AuthIndex"`
-	AuthType        string              `json:"AuthType"`
-	AuthFile        string              `json:"AuthFile"`
-	Source          string              `json:"Source"`
-	ReasoningEffort string              `json:"ReasoningEffort"`
-	ServiceTier     string              `json:"ServiceTier"`
-	RequestedAt     time.Time           `json:"RequestedAt"`
-	Latency         int64               `json:"Latency"`
-	TTFT            int64               `json:"TTFT"`
-	Failed          bool                `json:"Failed"`
-	Failure         usageFailure        `json:"Failure"`
-	Detail          usageDetail         `json:"Detail"`
-	ResponseHeaders map[string][]string `json:"ResponseHeaders"`
+	BaseURL              string              `json:"BaseURL"`
+	ResponseModel        string              `json:"ResponseModel"`
+	EffectiveServiceTier string              `json:"EffectiveServiceTier"`
+	SelectionID          string              `json:"SelectionID"`
+	Provider             string              `json:"Provider"`
+	ExecutorType         string              `json:"ExecutorType"`
+	Model                string              `json:"Model"`
+	Alias                string              `json:"Alias"`
+	APIKey               string              `json:"APIKey"`
+	AuthID               string              `json:"AuthID"`
+	AuthIndex            string              `json:"AuthIndex"`
+	AuthType             string              `json:"AuthType"`
+	AuthFile             string              `json:"AuthFile"`
+	Source               string              `json:"Source"`
+	ReasoningEffort      string              `json:"ReasoningEffort"`
+	ServiceTier          string              `json:"ServiceTier"`
+	RequestedAt          time.Time           `json:"RequestedAt"`
+	Latency              int64               `json:"Latency"`
+	TTFT                 int64               `json:"TTFT"`
+	Failed               bool                `json:"Failed"`
+	Failure              usageFailure        `json:"Failure"`
+	Detail               usageDetail         `json:"Detail"`
+	ResponseHeaders      map[string][]string `json:"ResponseHeaders"`
 }
 
 type usageFailure struct {
@@ -328,6 +331,7 @@ type usageFailure struct {
 }
 
 type usageDetail struct {
+	mediaUsage
 	InputTokens           int64 `json:"InputTokens"`
 	OutputTokens          int64 `json:"OutputTokens"`
 	ReasoningTokens       int64 `json:"ReasoningTokens"`
@@ -473,6 +477,8 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return okJSON(managementRegistrationResponse{
 			Routes: []managementRoute{
 				{Method: "GET", Path: "/plugins/codex-token-usage/summary", Description: "Token usage summary JSON."},
+				{Method: "GET", Path: "/plugins/codex-token-usage/model-price", Description: "Model rate history."},
+				{Method: "POST", Path: "/plugins/codex-token-usage/model-price", Description: "Save dated endpoint pricing."},
 				{Method: "GET", Path: "/plugins/codex-token-usage/provider-report", Description: "Provider usage, cost, and shared budget report."},
 				{Method: "GET", Path: "/plugins/codex-token-usage/export", Description: "Token usage CSV/JSON export."},
 				{Method: "POST", Path: "/plugins/codex-token-usage/autobans/release", Description: "Manually release active Codex 429 auto-bans."},
@@ -592,6 +598,9 @@ func pluginConfigFields() []configField {
 }
 
 func handleManagement(req managementRequest) managementResponse {
+	if req.Path == "/v0/management/plugins/"+pluginID+"/model-price" {
+		return handleModelPrice(req)
+	}
 	if req.Path == "/v0/management/plugins/"+pluginID+"/provider-report" {
 		return handleProviderReport(req)
 	}
@@ -607,6 +616,9 @@ func handleManagement(req managementRequest) managementResponse {
 	}
 	if strings.HasPrefix(req.Path, "/v0/management/plugins/"+pluginID+"/summary") {
 		window := firstQuery(req.Query, "window", "24h")
+		if view := firstQuery(req.Query, "view", ""); view == "overview" || view == "pool" {
+			return handleOverview(req, window, view)
+		}
 		limit := parseInt(firstQuery(req.Query, "limit", "50"), 50, 1, 5000)
 		forceRefresh := parseBoolString(firstQuery(req.Query, "refresh", "false"), false)
 		syncRefresh := forceRefresh && parseBoolString(firstQuery(req.Query, "sync", "false"), false)
@@ -1443,6 +1455,12 @@ func initializeSQLiteStore(ctx context.Context, db *sql.DB) error {
 	if err := ensureUsageEventColumns(ctx, db); err != nil {
 		return err
 	}
+	if _, err := db.ExecContext(ctx, archiveSchema); err != nil {
+		return err
+	}
+	if _, err := loadLegacyCatalog(ctx, db); err != nil {
+		return err
+	}
 	if err := normalizeStoredLatencyColumns(ctx, db); err != nil {
 		return err
 	}
@@ -1574,7 +1592,7 @@ func (s *store) repairSQLiteDatabase(ctx context.Context, causes ...error) error
 		return fmt.Errorf("back up sqlite database before repair: %w", err)
 	}
 	if simpleErr := repairSQLiteDatabaseInPlace(ctx, dbPath, backupPath, causes...); simpleErr != nil {
-		if resetErr := resetSQLiteDatabaseToEmpty(ctx, dbPath, backupPath); resetErr != nil {
+		if resetErr := resetWithRecoveryStatus(ctx, dbPath, backupPath); resetErr != nil {
 			return fmt.Errorf("simple sqlite repair failed after backup %q: %v; reset to an empty database failed: %w", backupPath, simpleErr, resetErr)
 		}
 	}
@@ -2278,9 +2296,11 @@ func normalizeStoredResetColumns(ctx context.Context, db *sql.DB) error {
 }
 
 func normalizeStoredLatencyColumns(ctx context.Context, db *sql.DB) error {
+	// Stored values are milliseconds. Only legacy nanosecond values beyond a
+	// full day in milliseconds can be distinguished safely from slow requests.
 	statements := []string{
-		`UPDATE usage_events SET latency_ms = CAST((latency_ms + 999999) / 1000000 AS INTEGER) WHERE latency_ms > 10000`,
-		`UPDATE usage_events SET ttft_ms = CAST((ttft_ms + 999999) / 1000000 AS INTEGER) WHERE ttft_ms > 10000`,
+		`UPDATE usage_events SET latency_ms = CAST((latency_ms + 999999) / 1000000 AS INTEGER) WHERE latency_ms > 86400000`,
+		`UPDATE usage_events SET ttft_ms = CAST((ttft_ms + 999999) / 1000000 AS INTEGER) WHERE ttft_ms > 86400000`,
 		`UPDATE usage_events SET latency_ms = ttft_ms WHERE ttft_ms > 0 AND (latency_ms <= 0 OR latency_ms < ttft_ms)`,
 	}
 	for _, statement := range statements {
@@ -2618,13 +2638,18 @@ func (m *quotaTriggerManager) runRound(ctx context.Context, cfg pluginConfig) {
 	m.mu.Unlock()
 }
 
-func (s *store) recordUsage(ctx context.Context, rec usageRecord) (writeErr error) {
-	defer func() {
-		if writeErr != nil {
-			s.ingestion.writeFailures.Add(1)
-			s.ingestion.lastWriteFailure.Store(time.Now().Unix())
-		}
-	}()
+func (s *store) recordUsage(ctx context.Context, rec usageRecord) error {
+	_, err := withSQLiteAutoRepair(ctx, s, "record usage", func() (struct{}, error) {
+		return struct{}{}, s.recordUsageOnce(ctx, rec)
+	})
+	if err != nil {
+		s.ingestion.writeFailures.Add(1)
+		s.ingestion.lastWriteFailure.Store(time.Now().Unix())
+	}
+	return err
+}
+
+func (s *store) recordUsageOnce(ctx context.Context, rec usageRecord) error {
 	db, _, err := s.open(ctx)
 	if err != nil {
 		return err
@@ -2635,6 +2660,12 @@ func (s *store) recordUsage(ctx context.Context, rec usageRecord) (writeErr erro
 	if rec.Detail.CacheCreationTokens <= 0 {
 		rec.Detail.CacheCreationTokens = maxInt64(rec.Detail.CacheCreation5mTokens, 0) + maxInt64(rec.Detail.CacheCreation1hTokens, 0)
 	}
+	// Guardian is a routed name; the host may identify the actual serving model.
+	if served := strings.TrimSpace(rec.ResponseModel); served != "" && len(served) <= 128 && (rec.Model == "" || strings.EqualFold(rec.Model, "codex-auto-review")) {
+		rec.Alias = firstNonEmptyString(rec.Alias, rec.Model)
+		rec.Model = served
+	}
+	rec.ServiceTier = firstNonEmptyString(rec.EffectiveServiceTier, rec.ServiceTier)
 	total := fallbackUsageTotal(rec)
 	primaryPct := headerFloat(rec.ResponseHeaders, "x-codex-primary-used-percent")
 	secondaryPct := headerFloat(rec.ResponseHeaders, "x-codex-secondary-used-percent")
@@ -2655,7 +2686,12 @@ func (s *store) recordUsage(ctx context.Context, rec usageRecord) (writeErr erro
 	if ttftMs > 0 && (latencyMs <= 0 || latencyMs < ttftMs) {
 		latencyMs = ttftMs
 	}
-	_, err = db.ExecContext(ctx, insertSQL,
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, insertSQL,
 		rec.RequestedAt.Unix(),
 		trim(rec.Provider), trim(rec.ExecutorType), trim(rec.Model), trim(rec.Alias),
 		trim(rec.APIKey), trim(rec.AuthID), trim(rec.AuthIndex), trim(rec.AuthType), trim(rec.Source),
@@ -2666,6 +2702,20 @@ func (s *store) recordUsage(ctx context.Context, rec usageRecord) (writeErr erro
 	)
 	if err != nil {
 		return err
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return err
+	}
+	miss, err := recordBilling(ctx, tx, id, rec, total)
+	if err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	if miss {
+		globalModelPriceUpdater.schedule(true)
 	}
 	for _, effect := range []error{
 		releaseProtectionReservation(ctx, db, rec),

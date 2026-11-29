@@ -139,6 +139,47 @@ WHERE type='index' AND name=?`, damagedIndex).Scan(&indexCount); err != nil {
 	if len(resetFiles) != 0 {
 		t.Fatalf("temporary reset files left behind: %v", resetFiles)
 	}
+	s.close()
+	if err := s.recordUsage(ctx, usageRecord{Provider: "fixture", Model: "new", Detail: usageDetail{TotalTokens: 7}}); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := s.summary(ctx, "24h", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagnostic := reopened["diagnostics"].(diagnosticsSummary).Database
+	event := diagnostic.Recovery
+	if diagnostic.UsageEvents != 1 || event == nil || event.ChangedAt == "" || event.Backup != backups[0] || event.Result != "recording_in_new_database" {
+		t.Fatalf("reopened diagnostic %+v, marker %+v", diagnostic, event)
+	}
+	for _, alert := range reopened["alerts"].([]dashboardAlert) {
+		if alert.ID == "usage-history-break" && alert.Active && strings.Contains(alert.Detail, event.Backup) {
+			return
+		}
+	}
+	t.Fatal("reopened dashboard missing history break")
+}
+
+func TestWriteRecoversWithoutDashboard(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	_, path, err := s.open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.close()
+	corruptSQLiteIndexRootpage(t, path, "idx_usage_events_provider_model_requested")
+	if err := s.recordUsage(ctx, usageRecord{Provider: "fixture", Model: "resumed", Detail: usageDetail{TotalTokens: 11}}); err != nil {
+		t.Fatal(err)
+	}
+	db, _, err := s.open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM usage_events WHERE total_tokens=11").Scan(&n); err != nil || n != 1 || latestRecoveryStatus(path) == nil {
+		t.Fatalf("recovered write count %d error %v", n, err)
+	}
 }
 
 func corruptSQLiteIndexRootpage(t *testing.T, dbPath string, indexName string) {

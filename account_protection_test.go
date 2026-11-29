@@ -52,7 +52,7 @@ func newProtectionTestDB(t *testing.T) *sql.DB {
 	}
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
-	if _, err := db.Exec(schemaSQL); err != nil {
+	if _, err := db.Exec(schemaSQL + archiveSchema); err != nil {
 		t.Fatal(err)
 	}
 	return db

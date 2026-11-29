@@ -1,6 +1,7 @@
 package main
 
 const dashboardScripts = `
+if(window.self!==window.top)document.documentElement.classList.add('embedded');
 const managementApi='/v0/management/plugins/__PLUGIN_ID__/summary';
 const managementExportApi='/v0/management/plugins/__PLUGIN_ID__/export';
 const providerReportApi='/v0/management/plugins/__PLUGIN_ID__/provider-report';
@@ -70,9 +71,7 @@ let quotaActivationSelected=new Set();
 let quotaActivationPage=1;
 let quotaActivationRenderedJobID='';
 const quotaActivationPageSize=50;
-let activePage='codex';
-let selectedProviders=[];
-let providerSelectionSaved=false;
+let activePage='overview';
 let currentLang=effectiveLanguage();
 let loading=false;
 let summaryAbortController=null;
@@ -97,7 +96,9 @@ document.getElementById('forget-key').onclick=()=>{
   location.reload();
 };
 const saved=managementKey(); if(saved) keyEl.value=saved;
-selectedProviders=loadSelectedProviders();
+` + dashboardOverview + `
+initOverview();
+` + dashboardRates + `
 initLanguageControl();
 initAuthImportControl();
 initBatchProxyControl();
@@ -109,12 +110,21 @@ initQuotaActivationControl();
 initUIPreferences();
 applyHostTheme();
 observeHostTheme();
-document.getElementById('refresh').onclick=load;
-document.getElementById('window').onchange=e=>{safeStorageSet(safeLocalStorage(),'cpa_token_usage_window',e.target.value);showCachedSummaryForWindow(e.target.value);load(false,false,{keepExisting:true,abortPrevious:true})};
+document.getElementById('refresh').onclick=()=>load(true,false,{abortPrevious:true});
+document.getElementById('window').onchange=e=>{showCachedSummaryForWindow(e.target.value);load(false,false,{keepExisting:true,abortPrevious:true})};
 document.getElementById('export-logs').onclick=openLogExportModal;
-document.getElementById('tab-strip').addEventListener('click',e=>{const btn=e.target.closest('.tab[data-target]');if(btn)switchPage(btn.dataset.target)});
-document.getElementById('provider-picker-button').onclick=()=>document.getElementById('provider-picker').classList.toggle('open');
-document.addEventListener('click',e=>{const picker=document.getElementById('provider-picker');if(!picker.contains(e.target))picker.classList.remove('open')});
+const navToggle=document.getElementById('nav-toggle');
+function setNavigation(open){
+  document.body.classList.toggle('nav-open',open);
+  navToggle.setAttribute('aria-expanded',String(open));
+}
+navToggle.onclick=()=>setNavigation(navToggle.getAttribute('aria-expanded')!=='true');
+document.addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&document.body.classList.contains('nav-open')){setNavigation(false);navToggle.focus()}
+});
+document.querySelector('.rail-tools').addEventListener('click',()=>setNavigation(false));
+keyEl.addEventListener('keydown',event=>{if(event.key==='Enter')document.getElementById('refresh').click()});
+document.getElementById('tab-strip').addEventListener('click',e=>{const btn=e.target.closest('.tab[data-target]');if(btn)navigate(btn.dataset.target)});
 document.getElementById('account-filter').oninput=()=>{accountPage=1;renderAccounts()};
 document.getElementById('account-sort').onchange=e=>{safeStorageSet(safeLocalStorage(),'cpa_token_usage_account_sort',e.target.value);accountPage=1;renderAccounts()};
 document.getElementById('account-page-size').onchange=(e)=>{accountPageSize=Number(e.target.value)||25;safeStorageSet(safeLocalStorage(),'cpa_token_usage_account_page_size',String(accountPageSize));accountPage=1;renderAccounts()};
@@ -123,9 +133,9 @@ document.getElementById('account-next').onclick=()=>{accountPage=accountPage+1;r
 document.getElementById('autoban-page-size').onchange=(e)=>{autobanPageSize=Number(e.target.value)||10;safeStorageSet(safeLocalStorage(),'cpa_token_usage_autoban_page_size',String(autobanPageSize));autobanPage=1;renderAutobans(poolData().autobans)};
 document.getElementById('autoban-prev').onclick=()=>{autobanPage=Math.max(1,autobanPage-1);renderAutobans(poolData().autobans)};
 document.getElementById('autoban-next').onclick=()=>{autobanPage=autobanPage+1;renderAutobans(poolData().autobans)};
-  setInterval(()=>{if(!document.hidden&&!loading&&!invalidAuthDeleting&&!workspaceDeactivatedDeleting&&!autobanReleaseBusy&&!quotaActivationBusy&&!document.getElementById('provider-picker').classList.contains('open'))load()},15000);
+  setInterval(()=>{if(!document.hidden&&!loading&&!invalidAuthDeleting&&!workspaceDeactivatedDeleting&&!autobanReleaseBusy&&!quotaActivationBusy)load()},15000);
 function initUIPreferences(){
-  const savedWindow=safeStorageGet(safeLocalStorage(),'cpa_token_usage_window'); if(savedWindow&&selectHasValue('window',savedWindow))document.getElementById('window').value=savedWindow;
+
   const savedSort=safeStorageGet(safeLocalStorage(),'cpa_token_usage_account_sort'); if(savedSort&&selectHasValue('account-sort',savedSort))document.getElementById('account-sort').value=savedSort;
   const savedPage=Number(safeStorageGet(safeLocalStorage(),'cpa_token_usage_account_page_size')||25); if(savedPage){accountPageSize=savedPage;document.getElementById('account-page-size').value=String(savedPage)}
   const savedAutobanPage=Number(safeStorageGet(safeLocalStorage(),'cpa_token_usage_autoban_page_size')||10); if(savedAutobanPage&&selectHasValue('autoban-page-size',String(savedAutobanPage))){autobanPageSize=savedAutobanPage;document.getElementById('autoban-page-size').value=String(savedAutobanPage)}
@@ -155,6 +165,7 @@ function currentLogExportScope(){
   if(activePage==='codex')return {scope:'codex',provider:''};
   if(activePage==='xai')return {scope:'xai',provider:''};
   if(activePage==='providers')return {scope:'providers',provider:''};
+  if(activePage.startsWith('provider-'))return {scope:'provider',provider:endpointName()||historicalDetail||''};
   const page=document.querySelector('.tab[data-target="'+activePage+'"]');
   return {scope:'provider',provider:page?.dataset.provider||''};
 }
@@ -327,7 +338,8 @@ async function runQuotaActivation(){
 }
 function openLogExportModal(){
   populateLogExportFilters();
-  setLogExportStatus('按当前页面范围导出请求日志。','');
+  const earliest=lastData?.diagnostics?.database?.earliest_detail_at;
+  setLogExportStatus(earliest?tr('最早可查明细')+' '+new Date(earliest).toLocaleString():tr('暂无请求记录'),'');
   logExportModal.hidden=false;
   setTimeout(()=>document.getElementById('log-export-account').focus(),0);
 }
@@ -372,7 +384,7 @@ async function downloadLogExport(){
   params.set('limit','20000');
   params.set('type','logs');
   params.set('format',format);
-  params.set('scope',ctx.scope);
+  params.set('scope',ctx.scope==='provider'&&!historicalDetail?'module':ctx.scope);
   const provider=firstText(document.getElementById('log-export-provider').value,ctx.provider);
   if(provider)params.set('provider',provider);
   for(const pair of [['account','log-export-account'],['date','log-export-date'],['model','log-export-model'],['status','log-export-status']]){
@@ -1823,27 +1835,31 @@ async function writeBatchProxy(proxy,donePrefix,failPrefix,progressPrefix){
 }
 function syncLanguageControl(){if(languageEl)languageEl.value=languageMode()}
 function switchPage(page){
-  activePage=page||'codex';
+  activePage=page;
+  const pool=homePool(),name=endpointName()||historicalDetail;
+  const title=page==='overview'?tr('首页'):page==='providers'?tr('历史用量'):pool?poolTitle(pool.name):name||poolTitle(page);
+  document.getElementById('page-title').textContent=title;
+  document.getElementById('export-logs').hidden=page==='overview'||!!pool;
+  if(page==='overview')renderHome();
   document.querySelectorAll('.tab[data-target]').forEach(btn=>{
-    const on=btn.dataset.target===activePage;
-    btn.classList.toggle('active',on);
-    btn.setAttribute('aria-selected',on?'true':'false');
+    const on=btn.dataset.target===page;btn.classList.toggle('active',on);btn.setAttribute('aria-selected',String(on));
   });
-  const contentPage=activePage==='xai'?'codex':activePage;
-  document.querySelectorAll('[data-page]').forEach(el=>el.classList.toggle('page-on',el.dataset.page===contentPage));
-  if(lastData&&(activePage==='codex'||activePage==='xai')){
-    renderPoolPage(lastData);
-    applyLocale();
+  const pages=document.getElementById('provider-pages');
+  if(name && page.startsWith('provider-')){
+    if(pages.firstElementChild?.dataset.page!==page)pages.innerHTML=providerPageHTML(name);
+    if(lastData){renderSingleProviderPage(lastData,name);loadActiveProviderReport()}
+  }else if(pages.firstElementChild)pages.replaceChildren();
+  const content=page==='xai'?'codex':page.startsWith('files-')?'pool-files':page;
+  document.querySelectorAll('[data-page]').forEach(el=>el.classList.toggle('page-on',el.dataset.page===content));
+  if(content==='pool-files')renderFileTable();
+  else if(lastData){
+    if(page==='providers'){
+      renderProviderPage(lastData);
+      replaceMarkup('history-pools',['codex','xai'].filter(k=>(k==='xai'?lastData.xai_accounts:lastData.accounts)?.length).map(k=>routeLink(k,poolTitle(k),'ghost')).join(''));
+    }else if(content==='codex')renderPoolPage(lastData);
   }
-  if(activePage.startsWith('provider-'))loadActiveProviderReport();
-  else if(activeProviderReport&&activeProviderReport.controller)activeProviderReport.controller.abort();
+  applyLocale();
 }
-function providerStorageKey(){return 'cpa_token_usage_provider_pages'}
-function providerKnownStorageKey(){return 'cpa_token_usage_provider_known'}
-function loadSelectedProviders(){const raw=safeStorageGet(safeLocalStorage(),providerStorageKey());providerSelectionSaved=raw!==null;try{return JSON.parse(raw||'[]').filter(Boolean)}catch(e){return []}}
-function saveSelectedProviders(){providerSelectionSaved=true;safeStorageSet(safeLocalStorage(),providerStorageKey(),JSON.stringify(selectedProviders))}
-function loadKnownProviders(){try{return JSON.parse(safeStorageGet(safeLocalStorage(),providerKnownStorageKey())||'[]').filter(Boolean)}catch(e){return []}}
-function saveKnownProviders(names){safeStorageSet(safeLocalStorage(),providerKnownStorageKey(),JSON.stringify(names))}
 function providerID(name){return 'provider-'+btoa(unescape(encodeURIComponent(name||'unknown'))).replace(/=+$/,'').replace(/\+/g,'-').replace(/\//g,'_')}
 function providerLabel(name){
   name=String(name||'unknown').trim()||'unknown';
@@ -1855,91 +1871,38 @@ function providerLabel(name){
   }
   return name;
 }
-function ensureProviderSelection(providers){
-  const names=[...new Set(providers.map(p=>p.provider).filter(Boolean))];
-  const valid=new Set(names);
-  const resolve=name=>valid.has(name)?name:names.find(key=>providerLabel(key)===name);
-  const known=loadKnownProviders().map(resolve).filter(Boolean);
-  const knownSet=new Set(known);
-  selectedProviders=[...new Set(selectedProviders.map(resolve).filter(Boolean))];
-  if(!providerSelectionSaved&&!selectedProviders.length){
-    selectedProviders=names.slice(0,Math.min(4,names.length));
-    saveSelectedProviders();
-  }else if(providerSelectionSaved&&known.length===0&&names.length<=8){
-    selectedProviders=names;
-    saveSelectedProviders();
-  }else if(known.length>0){
-    const added=names.filter(name=>!knownSet.has(name));
-    if(added.length&&selectedProviders.length<8){
-      selectedProviders=[...new Set(selectedProviders.concat(added.slice(0,8-selectedProviders.length)))];
-      saveSelectedProviders();
-    }
-  }
-  saveKnownProviders(names);
-}
-function renderProviderPicker(providers){
-  ensureProviderSelection(providers);
-  const selected=new Set(selectedProviders);
-  document.getElementById('provider-picker-button').innerHTML='显示接入点 <span class="tab-count">'+fmt(selectedProviders.length)+'/'+fmt(providers.length)+'</span>';
-  document.getElementById('provider-picker-panel').innerHTML=providers.map(p=>{
-    const name=p.provider;
-    return '<label class="picker-row" title="'+esc(name)+'"><input type="checkbox" data-provider="'+esc(name)+'" '+(selected.has(name)?'checked':'')+'><span class="picker-name">'+esc(providerLabel(name))+'</span><span class="picker-meta">'+compact(p.total_tokens)+' tok</span></label>';
-  }).join('') || '<div class="muted" style="padding:6px">暂无其他 AI Provider</div>';
-  document.querySelectorAll('#provider-picker-panel input[data-provider]').forEach(input=>input.onchange=e=>{
-    const name=e.target.dataset.provider;
-    if(e.target.checked){
-      if(!selectedProviders.includes(name))selectedProviders.push(name);
-    }else{
-      selectedProviders=selectedProviders.filter(v=>v!==name);
-      if(activePage===providerID(name))switchPage('providers');
-    }
-    saveSelectedProviders();
-    renderProviderTabsAndPages(lastData||{});
-  });
-}
-function renderProviderTabsAndPages(data){
-  const providers=data.providers||[];
-  renderProviderPicker(providers);
-  const providerMap=new Map(providers.map(p=>[p.provider,p]));
-  const tabs=selectedProviders.filter(name=>providerMap.has(name)).map(name=>{
-    const p=providerMap.get(name);
-    return '<button class="tab" data-target="'+providerID(name)+'" data-provider="'+esc(name)+'" role="tab" aria-selected="false" title="'+esc(name)+'">'+esc(providerLabel(name))+'<span class="tab-count">'+compact(p.total_tokens)+'</span></button>';
-  }).join('');
-  document.getElementById('provider-tabs').innerHTML=tabs;
-  document.getElementById('provider-pages').innerHTML=selectedProviders.filter(name=>providerMap.has(name)).map(name=>providerPageHTML(name)).join('');
-  selectedProviders.filter(name=>providerMap.has(name)).forEach(name=>renderSingleProviderPage(data,name));
-  if(activePage!=='codex'&&activePage!=='xai'&&activePage!=='providers'&&!document.querySelector('[data-page="'+activePage+'"]'))switchPage('providers');
-  switchPage(activePage);
-}
 function providerPageHTML(name){
   const id=providerID(name);
   return '<section data-page="'+id+'">'+
-    '<div class="command-grid">'+
-      '<section class="section"><h2><span>'+esc(name)+'</span><span class="mini">独立 Provider 统计，不进入 Codex 账号池</span></h2><div class="section-body"><div class="cards">'+
+    '<div class="headline-metrics">'+
         '<div class="metric" style="--accent:var(--blue)"><div class="label">请求数</div><div class="value" id="'+id+'-requests">-</div><div class="sub" id="'+id+'-success">成功率 -</div></div>'+
-        '<div class="metric" style="--accent:var(--cyan)"><div class="label">总 Token</div><div class="value" id="'+id+'-total">-</div><div class="sub">当前 Provider</div></div>'+
         '<div class="metric" style="--accent:var(--blue)"><div class="label">费用估算</div><div class="value" id="'+id+'-cost">-</div><div class="sub" id="'+id+'-cost-sub">按模型价格估算</div></div>'+
+        '<div class="metric" style="--accent:var(--orange)"><div class="label">缓存 Token</div><div class="value" id="'+id+'-cache">-</div><div class="sub" id="'+id+'-cache-share">缓存率 -</div></div>'+
+        '<div class="metric"><div class="label">成功率</div><div class="value" id="'+id+'-success-value">—</div></div>'+
+    '</div>'+
+    '<section class="section" style="margin-top:8px" id="'+id+'-quota" hidden><h2><span>Codex 上游额度</span><span class="mini">来自上游响应，不是本地 Token 统计</span></h2><div class="section-body"><div class="cards" id="'+id+'-quota-windows"></div></div></section>'+
+    '<section class="section extra-metrics"><h2>更多指标</h2><div class="cards section-body">'+
+        '<div class="metric" style="--accent:var(--cyan)"><div class="label">总 Token</div><div class="value" id="'+id+'-total">-</div><div class="sub">当前 Provider</div></div>'+
         '<div class="metric" style="--accent:var(--cyan)"><div class="label">输入 Token</div><div class="value" id="'+id+'-input">-</div><div class="sub" id="'+id+'-input-share">占比 -</div></div>'+
         '<div class="metric" style="--accent:var(--violet)"><div class="label">输出 Token</div><div class="value" id="'+id+'-output">-</div><div class="sub" id="'+id+'-output-share">占比 -</div></div>'+
-        '<div class="metric" style="--accent:var(--orange)"><div class="label">缓存 Token</div><div class="value" id="'+id+'-cache">-</div><div class="sub" id="'+id+'-cache-share">缓存率 -</div></div>'+
         '<div class="metric" style="--accent:var(--red)"><div class="label">429 次数</div><div class="value bad" id="'+id+'-429">-</div><div class="sub">限流次数</div></div>'+
         '<div class="metric" style="--accent:var(--cyan)"><div class="label">模型数</div><div class="value" id="'+id+'-models-count">-</div><div class="sub">此 Provider</div></div>'+
         '<div class="metric" style="--accent:var(--blue)"><div class="label">平均耗时</div><div class="value" id="'+id+'-latency">-</div><div class="sub" id="'+id+'-latency-sub">慢请求 -</div></div>'+
         '<div class="metric" style="--accent:var(--cyan)"><div class="label">首 Token</div><div class="value" id="'+id+'-ttft">-</div><div class="sub" id="'+id+'-ttft-sub">慢首包 -</div></div>'+
         '<div class="metric" style="--accent:var(--violet)"><div class="label">输出速度</div><div class="value" id="'+id+'-throughput">-</div><div class="sub">输出 Token / 秒</div></div>'+
-      '</div></div></section>'+
-      '<section class="section"><h2><span>Token 结构</span><span class="mini">'+esc(name)+'</span></h2><div class="section-body"><div class="mix" id="'+id+'-mix"></div></div></section>'+
-    '</div>'+
-    '<section class="section" style="margin-top:8px" id="'+id+'-quota" hidden><h2><span>Codex 上游额度</span><span class="mini">来自上游响应，不是本地 Token 统计</span></h2><div class="section-body"><div class="cards" id="'+id+'-quota-windows"></div></div></section>'+
-    '<section class="section" style="margin-top:8px"><h2><span>供应商运营</span><button type="button" id="'+id+'-edit-budget">编辑共享预算</button></h2><div class="section-body"><p class="muted" id="'+id+'-report-status" role="status"></p><div class="cards" id="'+id+'-report-cards"></div><h3>费用与用量趋势</h3><p class="muted" id="'+id+'-trend-range"></p><div class="scroll model-table-wrap" style="max-height:320px"><table><thead><tr><th>时间</th><th>请求</th><th>总 Token</th><th>估算费用</th><th>未定价 Token</th></tr></thead><tbody id="'+id+'-report-trend"></tbody></table></div></div></section>'+
-    '<section class="section" style="margin-top:8px"><h2><span>模型排行</span><span class="mini">'+esc(name)+'</span></h2><div class="scroll model-table-wrap"><table><thead><tr><th>模型</th><th>别名</th><th>Provider</th><th>请求</th><th>总 Token</th><th>费用</th><th>性能</th><th>输入</th><th>输出</th><th>缓存</th><th>缓存率</th></tr></thead><tbody id="'+id+'-models"></tbody></table></div></section>'+
+    '</div></section>'+
+    '<section class="section"><h2>Token 结构</h2><div class="section-body"><div class="mix" id="'+id+'-mix"></div></div></section>'+
+    '<section class="section" style="margin-top:8px"><h2><span>供应商运营</span><button type="button" disabled id="'+id+'-edit-budget">编辑共享预算</button></h2><div class="section-body"><p class="muted" id="'+id+'-report-status" role="status"></p><div class="cards" id="'+id+'-report-cards"></div><h3>费用与用量趋势</h3><p class="muted" id="'+id+'-trend-range"></p><div class="scroll model-table-wrap" style="max-height:320px"><table><thead><tr><th>时间</th><th>请求</th><th>总 Token</th><th>估算费用</th><th>未定价 Token</th></tr></thead><tbody id="'+id+'-report-trend"></tbody></table></div></div></section>'+
+    '<section class="section" style="margin-top:8px"><h2><span>模型排行</span><span class="mini">'+esc(name)+'</span></h2><div class="scroll model-table-wrap"><table><thead><tr><th>模型</th><th>Provider</th><th>请求</th><th>总 Token</th><th class="num">费用</th><th>基础单价 · 美元 / 百万 Token</th><th>性能</th><th>输入</th><th>输出</th><th>缓存</th><th>缓存率</th></tr></thead><tbody id="'+id+'-models"></tbody></table></div></section>'+
     '<section class="section" style="margin-top:8px"><h2><span>最近请求</span><button type="button" id="'+id+'-recent-filter">全部请求 · 只看失败</button></h2><div class="scroll recent-table-wrap"><table><thead><tr><th>模型</th><th>耗时</th><th>Tokens</th><th>费用</th><th>详情</th></tr></thead><tbody id="'+id+'-recent"></tbody></table></div></section>'+
     '<div class="pager" id="'+id+'-report-pages"></div></section>';
 }
 const i18nEn={
-  '在本机记住':'Remember on this device','忘记此设备':'Forget this device','需要处理':'Needs attention',
+  '工作区':'Workspace','管理工具':'Management tools','更多指标':'More metrics','导航':'Navigation','供应商':'Providers',
+  '在本机记住':'Remember on this device','忘记此设备':'Forget this device','密钥保存在此浏览器，同源页面脚本可读取':'Stored in this browser and accessible to same-origin scripts',
+  '在本机记住':'Remember on this device','忘记此设备':'Forget this device',
   '密钥保存在此浏览器，同源页面脚本可读取':'The key is stored in this browser and can be read by scripts on the same origin.',
-  '查看失败请求':'View failed requests','仅重试失败项':'Retry failed items only','最近有效额度观测':'Last valid quota observation',
+  '仅重试失败项':'Retry failed items only','最近有效额度观测':'Last valid quota observation',
   '仅失败 · 显示全部':'Failures only · Show all','全部请求 · 只看失败':'All requests · Show failures',
   '仅显示最近 240 个时间桶，全期总计见上方':'Showing the latest 240 intervals. Totals cover the full period.',
   '用量写入失败':'Usage write failures','账号状态更新失败':'Account state update failures',
@@ -2468,13 +2431,16 @@ const i18nEn={
   '暂无额度快照':'No quota snapshots',
   '次':'times'
 };
+Object.assign(i18nEn,{'每百万 Token 基础单价：输入 / 输出':'Base USD per million tokens: input / output','缓存读取':'Cache read','暂无匹配单价':'No matched rate','缺少图像计价数据':'Image billing data unavailable','缺少语音计价数据':'Audio billing data unavailable','OpenAI 兼容':'OpenAI compatible','首页':'Home','历史用量':'Usage history','账号反代':'Account pools','AI 提供商':'AI providers','账号池':'pool','账号可用':'accounts available','全部可用':'All available','次失败':'failed','次请求':'requests','本期暂无请求':'No requests in this period','无失败请求':'No failed requests','已停用':'Disabled','等待加载':'Awaiting registration','状态未知':'Unknown status','系统提示':'System notices','没有匹配的账号文件':'No matching credential files','账号文件清单读取不完整':'Credential inventory incomplete','接入点配置读取不完整':'Endpoint configuration incomplete','无法读取宿主状态，账号可用数待确认':'Host status unavailable; availability unconfirmed','数据库恢复后，较早的用量和预算可能不完整':'Database recovered; earlier usage and budgets may be incomplete','尚未发现账号文件或 AI 接入点。可在 CPA 的认证文件或 AI 提供商页面添加。':'No account files or AI endpoints found. Add one in CPA under Auth Files or AI Providers.'});
+const translatedPhrases=Object.entries(i18nEn).sort((left,right)=>right[0].length-left[0].length);
 function tr(text){
   const source=String(text??'');
   if(currentLang!=='en')return source;
   if(i18nEn[source])return i18nEn[source];
   let out=source;
   const exact=(zh,en)=>{out=out.split(zh).join(en)};
-  Object.entries(i18nEn).sort((left,right)=>right[0].length-left[0].length).forEach(pair=>exact(pair[0],pair[1]));
+  if(!/[\u3400-\u9fff]/.test(source))return source;
+  translatedPhrases.forEach(pair=>exact(pair[0],pair[1]));
   [
     ['成功率 ','Success '],['缓存率 ','Cache rate '],['占总 ','total share '],['占 ','share '],
 	['已选 ','Selected '],[' · 文件 ',' · files '],[' · 运行时 ',' · runtime '],[' · 历史 ',' · legacy '],[' · 共 ',' · total '],
@@ -2499,7 +2465,9 @@ function tr(text){
 }
 function applyLocale(){
   const root=document.documentElement;
+  const previous=root.lang;
   root.lang=currentLang==='en'?'en':'zh-CN';
+  if(currentLang!=='en'&&previous!=='en')return;
   translateNode(document.body);
 }
 function translateNode(root){
@@ -2522,7 +2490,7 @@ function refreshLanguage(force=false){
   if(!force&&next===currentLang)return;
   currentLang=next;
   syncLanguageControl();
-  if(lastData)renderAll();else applyLocale();
+  if(homeData||lastData)switchPage(activePage);else applyLocale();
 }
 function applyHostTheme(){
   const root=document.documentElement;
@@ -2539,11 +2507,16 @@ function applyHostTheme(){
   }catch(e){}
   const pick=(names)=>{for(const el of sources){if(!el)continue;const cs=getComputedStyle(el);for(const n of names){const v=normalizeColor(cs.getPropertyValue(n));if(v)return v;}}return ''};
   const set=(name,names)=>{const v=pick(names);if(v)root.style.setProperty(name,v)};
-  const bgNames=['--cpa-bg','--background','--color-background','--body-bg','--el-bg-color-page','--ant-color-bg-layout'];
+  const bgNames=['--bg-primary','--cpa-bg','--background','--color-background','--body-bg','--el-bg-color-page','--ant-color-bg-layout'];
   const hostBg=pick(bgNames);
   const prefersDark=(()=>{try{return matchMedia('(prefers-color-scheme:dark)').matches}catch(e){return false}})();
   const dark=hostLooksDark||(!hostLooksLight&&(isDarkColor(hostBg)||(!hostBg&&prefersDark)));
   root.dataset.hostTheme=dark?'dark':'light';
+  set('--host-canvas',['--bg-primary']);
+  set('--host-panel',['--bg-secondary']);
+  set('--host-line',['--border-color']);
+  set('--host-text',['--text-primary']);
+  set('--host-muted',['--text-secondary']);
   set('--cpa-primary',['--cpa-primary','--primary','--color-primary','--el-color-primary','--ant-color-primary','--primary-color']);
   set('--cpa-info',['--cpa-info','--info','--color-info','--el-color-info','--ant-color-info']);
   set('--cpa-success',['--cpa-success','--success','--color-success','--el-color-success','--ant-color-success']);
@@ -2626,15 +2599,17 @@ function perfTone(r){
   if(failRate>=1||latency>=6000||ttft>=1500)return 'warn';
   return 'ok';
 }
-function perfCell(r){
+function perfCell(r,compactRow=false){
   const tone=perfTone(r);
   const title='耗时 '+fmtLatencyMs(r.avg_latency_ms)+' · 首包 '+fmtLatencyMs(r.avg_ttft_ms)+' · 输出 '+avgThroughput(r.output_tokens_per_second)+' · 慢请求 '+fmt(r.slow_requests||0)+' / 慢首包 '+fmt(r.slow_ttft_requests||0);
+  if(compactRow)return '<span class="metric-stack" title="'+esc(title)+'"><b class="'+tone+'">'+fmtLatencyMs(r.avg_latency_ms)+'</b><span>首包 '+fmtLatencyMs(r.avg_ttft_ms)+' · '+avgThroughput(r.output_tokens_per_second)+'</span></span>';
   return '<span class="metric-stack" title="'+esc(title)+'"><b class="'+tone+'">'+fmtLatencyMs(r.avg_latency_ms)+'</b><span>首包 '+fmtLatencyMs(r.avg_ttft_ms)+'</span><span>'+avgThroughput(r.output_tokens_per_second)+'</span></span>';
 }
 function tierText(v){v=String(v||'').trim(); if(!v)return ''; const lower=v.toLowerCase(); if(lower==='default'||lower==='standard')return ''; if(lower==='priority')return '优先'; if(lower==='flex')return '弹性'; return v}
 function requestStatusText(r){const code=Number(r.status_code||0)||((r.failed||false)?599:200); return (r.failed?('失败 '+code):('HTTP '+code))}
 function summaryWindowCacheKey(win){return String(win||'24h')+'|2000'}
 function showCachedSummaryForWindow(win){
+  if(activePage==='overview'||homePool())return false;
   const cached=summaryWindowCache.get(summaryWindowCacheKey(win));
   const st=document.getElementById('status');
   if(cached){
@@ -2647,39 +2622,48 @@ function showCachedSummaryForWindow(win){
   return false;
 }
 function summaryStatusText(data){
-  let text=tr('窗口：')+data.window+' · '+tr('数据库：')+data.db_path+' · '+tr('更新时间：')+data.generated_at+' · '+tr('管理接口');
+  const stamp=new Date(data.generated_at);
+  let text=tr('更新时间：')+(Number.isNaN(stamp.getTime())?data.generated_at:stamp.toLocaleTimeString(currentLang==='en'?'en-GB':'zh-CN',{hour12:false}));
+  document.getElementById('status').title=data.db_path||'';
   const pre=data.precompute||{};
   if(pre.stale)text+=' · '+tr('缓存数据，后台更新中');
   return text;
 }
 function scheduleStaleSummaryRefresh(win){
   clearTimeout(summaryStaleRefreshTimer);
-  summaryStaleRefreshTimer=setTimeout(()=>{if(document.getElementById('window').value===win&&!loading)load(true,false,{keepExisting:true,abortPrevious:true})},2500);
+  summaryStaleRefreshTimer=setTimeout(()=>{if(!document.hidden&&document.getElementById('window').value===win&&!loading)load(true,false,{keepExisting:true,abortPrevious:true})},2500);
 }
 async function load(forceRefresh=false,syncRefresh=false,options={}){
-  if(loading&&!options.abortPrevious)return;
+  const key=managementKey(),win=document.getElementById('window').value;
+  if(loading && summaryAbortController && !summaryAbortController.signal.aborted &&
+    summaryAbortController.page===activePage && summaryAbortController.win===win && summaryAbortController.key===key)return;
   if(summaryAbortController)summaryAbortController.abort();
   const controller=new AbortController();
+  Object.assign(controller,{page:activePage,win,key});
   summaryAbortController=controller;
   loading=true;
-  const key=managementKey(); if(key)safeStorageSet(safeSessionStorage(),'cpa_token_usage_key',key);
-  const win=document.getElementById('window').value;
+  if(key)safeStorageSet(safeSessionStorage(),'cpa_token_usage_key',key);
   const st=document.getElementById('status'); st.textContent=lastData&&options.keepExisting?tr('正在更新当前窗口...'):tr('加载中...');
   try{
     const data=await fetchSummary(win,key,forceRefresh,syncRefresh,controller.signal);
     if(controller!==summaryAbortController||keyEl.value!==key)return;
     if(rememberKeyEl.checked)safeStorageSet(safeLocalStorage(),deviceKey,key);
+    if(activePage==='overview'||homePool()){
+      if(activePage==='overview')homeData=data;else fileData=data;
+      switchPage(activePage);st.textContent=summaryStatusText(data);return data;
+    }
     lastData=data;
     summaryWindowCache.set(summaryWindowCacheKey(win),data);
     renderAll();
     st.textContent=summaryStatusText(lastData);
     if(lastData.precompute&&lastData.precompute.stale)scheduleStaleSummaryRefresh(win);
     return data;
-  }catch(e){if(e.name!=='AbortError')st.textContent=tr('失败')+': '+tr(e.message);return null}
+  }catch(e){if(controller===summaryAbortController&&e.name!=='AbortError')st.textContent=tr('失败')+': '+tr(e.message);return null}
   finally{if(controller===summaryAbortController){loading=false;summaryAbortController=null}}
 }
 async function fetchSummary(win,key,forceRefresh=false,syncRefresh=false,signal=null){
-  const url='?window='+encodeURIComponent(win)+'&limit=2000'+(forceRefresh?'&refresh=1':'')+(syncRefresh?'&sync=1':'');
+  const view=activePage==='overview'?'&view=overview':homePool()?'&view=pool&pool='+encodeURIComponent(homePool().name):'';
+  const url='?window='+encodeURIComponent(win)+view+'&limit=2000'+(forceRefresh?'&refresh=1':'')+(syncRefresh?'&sync=1':'');
   if(!key){showFallbackKeyInput();throw new Error('请填写备用 CPA 管理密钥后刷新。')}
   keyEl.classList.remove('on');
   const res=await fetch(managementApi+url,{headers:{Authorization:'Bearer '+key,Accept:'application/json'},signal});
@@ -2699,20 +2683,8 @@ function poolData(source){
   return {totals:data.xai_totals||{},accounts:data.xai_accounts||[],models:data.xai_models||[],trend:data.xai_trend||[],recent:data.xai_recent||[],autobans:states,provider:'xai'};
 }
 function renderAll(){
-  const data=lastData||{};
-  const xaiTab=document.querySelector('.tab[data-target="xai"]');
-  const xaiVisible=(data.xai_accounts||[]).some(r=>r.configured);
-  if(xaiTab){xaiTab.hidden=!xaiVisible;xaiTab.setAttribute('aria-hidden',xaiVisible?'false':'true');xaiTab.tabIndex=xaiVisible?0:-1}
-  if(!xaiVisible&&activePage==='xai')activePage='codex';
-  document.getElementById('tab-codex-count').textContent=fmt((data.accounts||[]).length);
-  document.getElementById('tab-xai-count').textContent=fmt((data.xai_accounts||[]).length);
-  document.getElementById('tab-provider-count').textContent=fmt((data.providers||[]).length);
-  renderPoolPage(data);
-  renderProviderPage(data);
-  renderProviderTabsAndPages(data);
   renderOpenManagementModals();
-  renderAttention(data);
-  applyLocale();
+  switchPage(activePage);
 }
 function renderOpenManagementModals(){
   if(!invalidAuthModal.hidden)renderInvalidAuthModal();
@@ -2722,11 +2694,14 @@ function renderOpenManagementModals(){
 function renderPoolPage(source){
   const data=poolData(source); const t=data.totals||{}; const total=t.total_tokens||0; const okReq=(t.requests||0)-(t.failed||0);
   renderPoolLabels(data);
+ const inventory=homeData?.pools?.find(p=>p.name===(isXAIPool()?'xai':'codex'));
+ document.getElementById('pool-availability').textContent=inventory?(inventory.states.unknown?'—':fmt(inventory.states.available||0))+' / '+fmt(inventory.total):'—';
+ document.getElementById('pool-quota-note').textContent=t.secondary_quota_estimated_accounts?tr('窗口额度余量')+' '+quotaValue(t.secondary_quota_remaining_estimate):tr('暂无额度观测');
   document.getElementById('m-requests').textContent=fmt(t.requests);
   document.getElementById('m-success').textContent='成功率 '+pct(ratio(okReq,t.requests));
   document.getElementById('m-total').textContent=compact(total);
   document.getElementById('m-cost').textContent=money(t.cost_usd);
-  document.getElementById('m-cost-sub').textContent=t.cost_available?'模型价格已覆盖':'部分模型缺价格 · '+compact(t.unpriced_tokens||0)+' tok';
+  document.getElementById('m-cost-sub').textContent=costNote(t);
   document.getElementById('m-input').textContent=compact(t.input_tokens);
   document.getElementById('m-input-share').textContent='占比 '+pct(ratio(t.input_tokens,total));
   document.getElementById('m-output').textContent=compact(t.output_tokens);
@@ -2749,7 +2724,7 @@ function renderPoolPage(source){
   document.getElementById('m-ttft').textContent=fmtLatencyMs(t.avg_ttft_ms);
   document.getElementById('m-ttft-sub').textContent='慢首包 '+fmt(t.slow_ttft_requests||0);
   document.getElementById('m-throughput').textContent=avgThroughput(t.output_tokens_per_second);
-  renderTrend('trend',data.trend);
+  renderTrend('trend',data.trend,(source||lastData)?.trend_coverage?.[isXAIPool()?'xai':'codex']);
   renderTokenMix('token-mix',t);
   renderInsights(data);
   renderAutobans(data.autobans);
@@ -2759,7 +2734,6 @@ function renderPoolPage(source){
 }
 function renderPoolLabels(data){
   const xai=data.provider==='xai';
-  document.getElementById('pool-hero-hint').textContent=xai?'按账号聚合 xAI usage：Token 消耗、缓存率、请求健康和 xAI 专属错误状态。':'按账号聚合 CPA usage：Token 消耗、缓存率、请求健康、账号当前上报的动态额度窗口和最近异常。';
   document.getElementById('m-total-sub').textContent=xai?'xAI 账号池合计':'Codex 账号池合计';
   document.getElementById('m-429-sub').textContent=xai?'免费额度耗尽 / 短期限流':'限流/额度打满';
   document.getElementById('m-bans-label').textContent=xai?'不可用状态':'自动禁用';
@@ -2796,7 +2770,7 @@ function renderProviderPage(data){
   document.getElementById('pm-success').textContent='成功率 '+pct(ratio(okReq,t.requests));
   document.getElementById('pm-total').textContent=compact(total);
   document.getElementById('pm-cost').textContent=money(t.cost_usd);
-  document.getElementById('pm-cost-sub').textContent=t.cost_available?'模型价格已覆盖':'部分模型缺价格 · '+compact(t.unpriced_tokens||0)+' tok';
+  document.getElementById('pm-cost-sub').textContent=costNote(t);
   document.getElementById('pm-input').textContent=compact(t.input_tokens);
   document.getElementById('pm-input-share').textContent='占比 '+pct(ratio(t.input_tokens,total));
   document.getElementById('pm-output').textContent=compact(t.output_tokens);
@@ -2815,7 +2789,7 @@ function renderProviderPage(data){
   document.getElementById('pm-ttft-sub').textContent='慢首包 '+fmt(t.slow_ttft_requests||0);
   document.getElementById('pm-throughput').textContent=avgThroughput(t.output_tokens_per_second);
   renderTokenMix('provider-token-mix',t);
-  renderTrend('provider-trend',data.provider_trend||[]);
+  renderTrend('provider-trend',data.provider_trend||[],data.trend_coverage?.other);
   renderProviders(data.providers||[],total);
   renderKeySummaries(data.key_summaries||[]);
   renderModels('provider-models',data.provider_models||[]);
@@ -2832,31 +2806,33 @@ function providerQuotaWindowPresentation(window,now,requests){
   return {value:pct(window.used_percent),detail:detail.filter(Boolean).join(' · '),expired};
 }
 function renderProviderQuota(data,name,id){
-  const quota=(data.provider_quotas||[]).find(row=>providerEquals(row,name));
+  const members=historicalDetail?[name]:activeProviderReport?.report?.members||[];
+  const quotas=(data.provider_quotas||[]).filter(row=>members.includes(row.provider));
   const panel=document.getElementById(id+'-quota');
-  panel.hidden=!quota;
+  panel.hidden=!quotas.length;
   const windows=document.getElementById(id+'-quota-windows');
   windows.innerHTML='';
-  if(!quota)return;
+  if(!quotas.length)return;
   const now=Date.now()/1000;
   const displayTime=stamp=>stamp?new Date(stamp*1000).toLocaleString():'—';
-  windows.innerHTML='<div class="metric">'+esc(tr('最近请求'))+' '+esc(displayTime(quota.last_request_at))+'<br>'+esc(tr('最近有效额度观测'))+' '+esc(displayTime(quota.last_observed_at))+'</div>'+[['primary','主额度窗口'],['secondary','次额度窗口']].map(([slot,label])=>{
-    const current=(data.providers||[]).find(row=>providerEquals(row,name));
+  windows.innerHTML=quotas.map(quota=>'<div class="metric"><strong>'+esc(quota.provider)+'</strong><br>'+esc(tr('最近请求'))+' '+esc(displayTime(quota.last_request_at))+'<br>'+esc(tr('最近有效额度观测'))+' '+esc(displayTime(quota.last_observed_at))+'</div>'+[['primary','主额度窗口'],['secondary','次额度窗口']].map(([slot,label])=>{
+    const current=(data.providers||[]).find(row=>providerEquals(row,quota.provider));
     const entry=providerQuotaWindowPresentation(quota[slot],now,current&&current.requests);
     return '<div class="metric" style="--accent:var(--cyan)"><div class="label">'+esc(tr(label))+'</div><div class="'+(entry.expired?'sub':'value')+'">'+esc(entry.value)+'</div><div class="sub">'+esc(entry.detail)+'</div></div>';
-  }).join('');
+  }).join('')).join('');
 }
 function renderSingleProviderPage(data,name){
   const id=providerID(name);
-  const p=(data.providers||[]).find(r=>providerEquals(r,name))||{};
+  const p=historicalDetail?(data.providers||[]).find(r=>providerEquals(r,name))||{}:activeProviderReport?.report?.metrics;
+  if(!p)return;
   const total=p.total_tokens||0;
   const okReq=(p.requests||0)-(p.failed||0);
   const set=(suffix,value)=>{const el=document.getElementById(id+suffix);if(el)el.textContent=value};
   set('-requests',fmt(p.requests));
-  set('-success','成功率 '+pct(ratio(okReq,p.requests)));
+  set('-success',fmt(p.failed||0)+' '+tr('次失败'));set('-success-value',p.requests?pct(ratio(okReq,p.requests)):'—');
   set('-total',compact(total));
   set('-cost',money(p.cost_usd));
-  set('-cost-sub',p.cost_available?'模型价格已覆盖':'部分模型缺价格 · '+compact(p.unpriced_tokens||0)+' tok');
+  set('-cost-sub',costNote(p));
   set('-input',compact(p.input_tokens));
   set('-input-share','占比 '+pct(ratio(p.input_tokens,total)));
   set('-output',compact(p.output_tokens));
@@ -2874,41 +2850,9 @@ function renderSingleProviderPage(data,name){
   renderTokenMix(id+'-mix',p);
   renderProviderQuota(data,name,id);
 }
-function showProviderFailures(name){
-  if(!selectedProviders.includes(name)){selectedProviders.push(name);saveSelectedProviders()}
-  failedReportProvider=name;
-  activeProviderReport?.controller?.abort();
-  activeProviderReport=null;
-  renderProviderTabsAndPages(lastData);
-  switchPage(providerID(name));
-  document.getElementById(providerID(name)+'-recent')?.closest('section')?.scrollIntoView();
-}
-function renderAttention(data){
-  const container=document.getElementById('attention-items');
-  container.replaceChildren();
-  function add(message,provider){
-    const row=document.createElement('p');
-    row.textContent=message+' ';
-    if(provider){
-      const action=document.createElement('button');
-      action.textContent=tr('查看失败请求');action.onclick=()=>showProviderFailures(provider);row.append(action);
-    }
-    container.append(row);
-  }
-  for(const alert of data.alerts||[]){
-    const provider=alert.type==='provider_error_rate'&&(data.providers||[]).find(item=>item.provider===alert.target);
-    const status=provider?.main_failure_status;
-    add([data.window,tr(alert.message),alert.target,tr(alert.detail||''),status?'HTTP '+status:''].filter(Boolean).join(' · '),provider?.provider);
-  }
-  const ingestion=data.diagnostics?.database?.ingestion||{};
-  if(ingestion.write_failures)add(tr('用量写入失败')+' · '+fmt(ingestion.write_failures));
-  if(ingestion.state_update_failures)add(tr('账号状态更新失败')+' · '+fmt(ingestion.state_update_failures));
-  const count=container.childElementCount;
-  document.getElementById('attention').hidden=!count;
-  document.getElementById('attention-count').textContent=String(count);
-}
 async function loadActiveProviderReport(force=false){
-  const provider=lastData&&(lastData.providers||[]).find(row=>providerID(row.provider)===activePage);
+  const name=endpointName()||historicalDetail;
+  const provider=name?{provider:name}:null;
   if(!provider)return;
   const window=document.getElementById('window').value;
   if(!activeProviderReport||activeProviderReport.provider!==provider.provider||activeProviderReport.window!==window){
@@ -2923,6 +2867,7 @@ async function loadActiveProviderReport(force=false){
   state.controller=controller;
   setProviderReportStatus(state,'正在加载供应商报表...');
   const params=new URLSearchParams({provider:state.provider,window:state.window,model_page:state.modelPage,recent_page:state.recentPage,recent_status:failedReportProvider===state.provider?'failed':'all'});
+  if(!historicalDetail)params.set('view','module');
   try{
     const response=await fetch(providerReportApi+'?'+params,{headers:{Authorization:'Bearer '+managementKey(),Accept:'application/json'},signal:controller.signal});
     if(!response.ok)throw new Error(String(response.status));
@@ -2931,6 +2876,7 @@ async function loadActiveProviderReport(force=false){
     state.report=report;
     state.loaded=Date.now();
     renderProviderReport(state);
+    if(scrollToFailures){scrollToFailures=false;document.getElementById(providerID(name)+'-recent-filter')?.scrollIntoView({block:'center'})}
     setProviderReportStatus(state,'');
     applyLocale();
   }catch(error){
@@ -2953,13 +2899,14 @@ function renderProviderReport(state){
   edit.disabled=!report||providerBudgetSaving;
   edit.onclick=()=>editProviderBudget(state);
   if(!report)return;
+  if(lastData)renderSingleProviderPage(lastData,state.provider);
   const toggle=document.getElementById(id+'-recent-filter');
   toggle.textContent=tr(failedReportProvider===state.provider?'仅失败 · 显示全部':'全部请求 · 只看失败');
   toggle.onclick=()=>{failedReportProvider=failedReportProvider===state.provider?'':state.provider;state.recentPage=1;loadActiveProviderReport(true)};
   const budget=report.budget||{};
   const budgetLabels={not_configured:'未设置预算',invalid_config:'预算配置无效',warning:'接近预算',over:'达到或超过预算',under:'预算内',incomplete:'估算不完整'};
   const budgetText=budget.limit_usd>0?money(budget.cost_usd)+' / '+money(budget.limit_usd):tr(budgetLabels[budget.status]);
-  const details=[budget.month,budget.limit_usd>0?tr(budgetLabels[budget.status]):'',budget.unpriced_tokens>0&&budget.status!=='incomplete'?tr('估算不完整'):'',tr('仅估算，不是实际上游账单')].filter(Boolean).join(' · ');
+  const details=[budget.month,money(budget.cost_usd-budget.legacy_usd)+' '+tr('已计价'),money(budget.legacy_usd||0)+' '+tr('旧版估算'),fmt(budget.pending_requests)+' '+tr('笔待计价'),budget.limit_usd>0?tr(budgetLabels[budget.status]):'',budget.unpriced_tokens>0&&budget.status!=='incomplete'?tr('估算不完整'):'',tr('仅估算，不是实际上游账单')].filter(Boolean).join(' · ');
   const card=(label,value,detail='',tone='')=>'<div class="metric"><div class="label">'+esc(label)+'</div><div class="value '+tone+'">'+esc(value)+'</div><div class="sub">'+esc(detail)+'</div></div>';
   const statusLabels={ok:'成功','401':'HTTP 401','402':'HTTP 402','403':'HTTP 403','429':'HTTP 429','5xx':'HTTP 5xx',other:'其他状态'};
   document.getElementById(id+'-report-cards').innerHTML=card(tr('共享月预算'),budgetText,details,budget.status==='over'?'bad':budget.status==='warning'?'warn':'')+Object.keys(statusLabels).map(status=>card(tr(statusLabels[status]),fmt((report.statuses||{})[status]))).join('');
@@ -3015,19 +2962,42 @@ function renderTokenMix(target,t){
   ];
   document.getElementById(target).innerHTML=rows.map(r=>'<div class="mix-row"><div>'+r[0]+'</div><div class="bar"><span style="--color:'+r[2]+';width:'+Math.min(100,ratio(r[1],total)).toFixed(1)+'%"></span></div><div class="num">'+compact(r[1])+'</div></div>').join('');
 }
-function renderTrend(target,points){
-  const svg=document.getElementById(target); const w=900,h=270,pad=34;
-  if(!points.length){svg.innerHTML='<text x="450" y="135" text-anchor="middle" fill="currentColor">暂无趋势数据</text>';return}
+function renderTrend(target,points,coverage){
+  const range=document.getElementById(target+'-coverage');
+  range.textContent=[coverage?.start,coverage?.end].filter(Boolean).join(' — ')+(coverage?.truncated?' · '+tr('仅显示最近 240 个时间桶，全期总计见上方'):'');
+  range.hidden=!range.textContent;
+  const svg=document.getElementById(target);
+  const w=Math.max(240,Math.round(svg.getBoundingClientRect().width)),h=svg.clientHeight||206,pad=42;
+  svg.setAttribute('viewBox','0 0 '+w+' '+h);
+  svg.setAttribute('role','img');
+  svg.setAttribute('aria-label',tr('用量趋势')+' · '+range.textContent);
+  if(!points.length){svg.innerHTML='<text x="50%" y="50%" text-anchor="middle" fill="currentColor">暂无趋势数据</text>';return}
   const maxReq=Math.max(1,...points.map(p=>p.requests||0)); const maxTok=Math.max(1,...points.map(p=>p.total_tokens||0),...points.map(p=>p.output_tokens||0));
   const pointX=i=>pad+(w-pad*2)*(points.length===1?0:i/(points.length-1));
   const pointY=(p,key,max)=>h-pad-(h-pad*2)*((p[key]||0)/max);
   const path=(key,max)=>points.map((p,i)=>{const x=pointX(i); const y=pointY(p,key,max); return (i?'L':'M')+x.toFixed(1)+' '+y.toFixed(1)}).join(' ');
   const area=path('total_tokens',maxTok)+' L '+(w-pad)+' '+(h-pad)+' L '+pad+' '+(h-pad)+' Z';
   const ticks=[0,.25,.5,.75,1].map(v=>'<line x1="'+pad+'" x2="'+(w-pad)+'" y1="'+(h-pad-(h-pad*2)*v).toFixed(1)+'" y2="'+(h-pad-(h-pad*2)*v).toFixed(1)+'" stroke="var(--line)" stroke-dasharray="3 5"/>').join('');
-  svg.innerHTML=ticks+'<path d="'+area+'" fill="var(--cyan)" opacity=".10"/><path d="'+path('requests',maxReq)+'" fill="none" stroke="var(--blue)" stroke-width="3"/><path d="'+path('total_tokens',maxTok)+'" fill="none" stroke="var(--cyan)" stroke-width="3"/><path d="'+path('output_tokens',maxTok)+'" fill="none" stroke="var(--orange)" stroke-width="3"/><text x="'+pad+'" y="'+(h-8)+'" fill="var(--muted)" font-size="12">'+esc(points[0].bucket)+'</text><text x="'+(w-pad)+'" y="'+(h-8)+'" text-anchor="end" fill="var(--muted)" font-size="12">'+esc(points[points.length-1].bucket)+'</text>'+
+  const yLabels=[0,.5,1].map(v=>{
+    const y=(h-pad-(h-pad*2)*v).toFixed(1);
+    return '<text x="'+(pad-5)+'" y="'+y+'" text-anchor="end" dominant-baseline="middle" fill="var(--blue)" font-size="10">'+esc(compact(Math.round(v*maxReq)))+'</text>'+
+      '<text x="'+(w-pad+3)+'" y="'+y+'" dominant-baseline="middle" fill="var(--muted)" font-size="10">'+esc(compact(Math.round(v*maxTok)))+'</text>';
+  }).join('');
+  svg.innerHTML=ticks+yLabels+'<path d="'+area+'" fill="var(--cyan)" opacity=".10"/><path d="'+path('requests',maxReq)+'" fill="none" stroke="var(--blue)" stroke-width="3"/><path d="'+path('total_tokens',maxTok)+'" fill="none" stroke="var(--cyan)" stroke-width="3"/><path d="'+path('output_tokens',maxTok)+'" fill="none" stroke="var(--orange)" stroke-width="3"/><text x="'+pad+'" y="'+(h-8)+'" fill="var(--muted)" font-size="12">'+esc(points[0].bucket)+'</text><text x="'+(w-pad)+'" y="'+(h-8)+'" text-anchor="end" fill="var(--muted)" font-size="12">'+esc(points[points.length-1].bucket)+'</text>'+
     '<g class="trend-tooltip" style="display:none"><line class="trend-guide" x1="0" x2="0" y1="'+pad+'" y2="'+(h-pad)+'"/><circle class="trend-dot trend-dot-req" r="4" fill="var(--blue)"/><circle class="trend-dot trend-dot-total" r="4" fill="var(--cyan)"/><circle class="trend-dot trend-dot-output" r="4" fill="var(--orange)"/><g class="trend-tip"><rect class="trend-tip-box" width="168" height="82" rx="7"/><text class="trend-tip-title" x="10" y="18"></text><text class="trend-tip-line trend-tip-req" x="10" y="38"></text><text class="trend-tip-line trend-tip-total" x="10" y="56"></text><text class="trend-tip-line trend-tip-output" x="10" y="74"></text></g></g><rect class="trend-hit" x="'+pad+'" y="'+pad+'" width="'+(w-pad*2)+'" height="'+(h-pad*2)+'"/>';
   bindTrendTooltip(svg,points,{w,h,pad,maxReq,maxTok,pointX,pointY});
 }
+// Only the two persistent charts need resize handling. Ignore hidden tabs and unchanged widths.
+const chartResize=new ResizeObserver(entries=>{
+  for(const {target,contentRect} of entries){
+    if(!lastData||contentRect.width<=0||Math.round(contentRect.width)===target.viewBox.baseVal.width)continue;
+    const scope=target.id==='provider-trend'?'other':isXAIPool()?'xai':'codex';
+    const rows=scope==='other'?lastData.provider_trend:scope==='xai'?lastData.xai_trend:lastData.trend;
+    renderTrend(target.id,rows||[],lastData.trend_coverage?.[scope]);
+  }
+});
+chartResize.observe(document.getElementById('trend'));
+chartResize.observe(document.getElementById('provider-trend'));
 function bindTrendTooltip(svg,points,cfg){
   const tip=svg.querySelector('.trend-tooltip'); const hit=svg.querySelector('.trend-hit');
   if(!tip||!hit)return;
@@ -3134,11 +3104,14 @@ function accountStatus(r){
   return '<span class="status-pill ok">正常</span>';
 }
 function renderAccountTable(rows,total){
-  document.getElementById('account-table').innerHTML=rows.map(r=>'<tr>'+
+  const body=document.getElementById('account-table');
+  const expanded=new Set([...body.querySelectorAll('.account-identity[open]')].map(el=>el.dataset.identity));
+  const focused=document.activeElement?.closest('.account-identity')?.dataset.identity;
+  body.innerHTML=rows.map(r=>'<tr>'+
     td(accountIdentityCell(r),'account-cell')+
     td(metricStack(fmt(r.requests),'失败 '+fmt(r.failed||0)),'num')+
     td(accountSuccessCell(r),'num')+
-    td(perfCell(r),'num','perf')+
+    td(perfCell(r,true),'num','perf')+
     td(tokenCostStack(r,total),'num')+
     td(metricStack(pct(cacheRate(r)),compact(cacheTokens(r))),'num','cache')+
     td(isXAIPool()?xaiAccountStateCell(r):quotaWindowCell(r,'primary'),'num','quota5h')+
@@ -3146,6 +3119,10 @@ function renderAccountTable(rows,total){
     td('<span class="'+((r.rate_limited||0)>0?'danger':'ok')+'">'+fmt(r.rate_limited||0)+'</span>','num')+
     td(esc(r.last_seen||'-'))+td(accountStatus(r),'','status')+
   '</tr>').join('') || '<tr><td colspan="11" class="muted">没有匹配的账号。</td></tr>';
+  for(const el of body.querySelectorAll('.account-identity')){
+    if(expanded.has(el.dataset.identity))el.open=true;
+    if(el.dataset.identity===focused)el.querySelector('summary').focus({preventScroll:true});
+  }
 }
 function xaiAccountStateCell(r){return r.xai_state?'<span class="metric-stack"><b class="danger">'+esc(xaiStateLabel(r.xai_state))+'</b><span>HTTP '+fmt(r.xai_last_status_code||0)+'</span></span>':'<span class="status-pill ok">正常</span>'}
 function xaiAccountResetCell(r){if(!r.xai_state)return '<span class="muted">-</span>';const reset=firstText(r.xai_state_reset_at_text,r.xai_state==='unauthorized'||r.xai_state==='forbidden'?'更换认证后解除':'-');const remain=Number(r.xai_state_seconds_remaining);return '<span class="metric-stack"><b>'+esc(reset)+'</b><span>'+(remain>=0?esc(duration(remain)):'需处理认证文件')+'</span></span>'}
@@ -3168,7 +3145,9 @@ function accountIdentityCell(r){
   const accountId=firstText(r.chatgpt_account_id,'');
   const fileId=firstText(r.auth_file,r.auth_index,r.auth_id,'-');
   const id=accountId?('id '+accountId+' · '+fileId):fileId;
-  return '<span class="account-name" title="'+esc(name)+'">'+esc(name)+'</span><div class="account-meta">'+badges.join('')+'<span class="account-id" title="'+esc(id)+'">'+esc(id)+'</span></div>';
+  const tier=firstText(r.xai_tier,r.plan_type);
+  const identity=JSON.stringify([r.provider,r.auth_index,r.auth_file,r.auth_id]);
+  return '<details class="account-identity" data-identity="'+esc(identity)+'"><summary title="'+esc(name)+'"><span class="account-name">'+esc(name)+'</span>'+(tier?'<span class="account-tier">'+esc(tier)+'</span>':'')+'</summary><div class="account-meta">'+badges.join('')+'<span class="account-id">'+esc(id)+'</span></div></details>';
 }
 function triggerBadge(r){
   const status=r.quota_trigger_status||'';
@@ -3192,17 +3171,17 @@ function quotaWindowMissingCell(r,prefix){const presence=quotaWindowPresence(r,p
 function quotaWindowCell(r,prefix){const missing=quotaWindowMissingCell(r,prefix);if(missing)return missing;const label=quotaWindowLabel(r,prefix)||'窗口';return quotaCompact(label,r[prefix+'_used_percent'],r[prefix+'_window_tokens'],r[prefix+'_reset_at'])}
 function quotaEstimateCell(r){
   const total=Number(r.secondary_quota_total_estimate||0), remaining=Number(r.secondary_quota_remaining_estimate||0);
-  if(total<=0)return '<span class="metric-stack"><b class="muted">-</b><span>'+(!quotaWindowHasData(r,'secondary')?'尚未探测':'暂无 Token 容量')+'</span></span>';
+  if(total<=0)return '<span class="muted">暂无 Token 容量</span>';
   const usedPct=ratio(total-remaining,total);
   const tone=usedPct>=90?'danger':usedPct>=70?'warn':'ok';
-  return '<span class="metric-stack" title="按当前 '+(quotaWindowLabel(r,'secondary')||'动态')+' 窗口已用 Token、额度百分比和最近 quota trigger 快照实时估算"><b class="'+tone+'">余 '+quotaValue(remaining,true)+'</b><span>总 '+quotaValue(total)+' · 已用 '+pct(usedPct)+'</span></span>';
+  return '<span class="metric-stack" title="按当前 '+(quotaWindowLabel(r,'secondary')||'动态')+' 窗口已用 Token、额度百分比和最近 quota trigger 快照实时估算"><span class="'+tone+'">余 '+quotaValue(remaining,true)+' / '+quotaValue(total)+'</span></span>';
 }
-function quotaWindow2Cell(r){const missing=quotaWindowMissingCell(r,'secondary');return '<div class="metric-stack">'+(missing||quotaCompact(quotaWindowLabel(r,'secondary')||'窗口',r.secondary_used_percent,r.secondary_window_tokens,r.secondary_reset_at))+quotaEstimateCell(r)+'</div>'}
+function quotaWindow2Cell(r){const missing=quotaWindowMissingCell(r,'secondary');return missing||'<div class="metric-stack">'+quotaCompact(quotaWindowLabel(r,'secondary')||'窗口',r.secondary_used_percent,r.secondary_window_tokens,r.secondary_reset_at)+quotaEstimateCell(r)+'</div>'}
 function quotaSummaryText(r){const parts=[];if(quotaWindowHasData(r,'primary'))parts.push((quotaWindowLabel(r,'primary')||'窗口 1')+' '+pct(r.primary_used_percent));else if(quotaWindowPresence(r,'primary')==='absent')parts.push('窗口 1 无');if(quotaWindowHasData(r,'secondary'))parts.push((quotaWindowLabel(r,'secondary')||'窗口 2')+' '+pct(r.secondary_used_percent));else if(quotaWindowPresence(r,'secondary')==='absent')parts.push('窗口 2 无');return parts.length?parts.join(' · '):'暂无额度快照'}
-function tokenCostStack(r,total){const cost=r.cost_available||Number(r.cost_usd||0)>0?money(r.cost_usd):'缺价格'; const cls=r.cost_available?'cost-line':'cost-weak'; return '<span class="metric-stack"><b>'+compact(r.total_tokens)+'</b><span>占 '+pct(ratio(r.total_tokens,total))+'</span><span class="'+cls+'">'+esc(cost)+'</span></span>'}
+function tokenCostStack(r,total){const cost=r.cost_available||Number(r.cost_usd||0)>0?money(r.cost_usd):'缺价格'; const cls=r.cost_available?'cost-line':'cost-weak'; return '<span class="metric-stack"><b>'+compact(r.total_tokens)+'</b><span class="'+cls+'">'+esc(cost)+' · '+pct(ratio(r.total_tokens,total))+'</span></span>'}
 function renderProviders(rows,total){
   document.getElementById('providers').innerHTML=rows.map(r=>'<tr>'+
-    td('<span class="pill">'+esc(r.provider||'unknown')+'</span>')+td(fmt(r.requests),'num')+td(pct(successRate(r)),'num')+
+    td('<a href="#history" data-route="'+providerID(r.provider)+'" data-history="'+esc(r.provider)+'">'+esc(r.provider||'unknown')+'</a>')+td(fmt(r.requests),'num')+td(pct(successRate(r)),'num')+
     td(perfCell(r),'num')+td(meterCell(compact(r.total_tokens),ratio(r.total_tokens,total),'var(--blue)'),'num')+td(costCell(r),'num')+td(compact(r.input_tokens),'num')+td(compact(r.output_tokens),'num')+
     td(compact(cacheTokens(r)),'num')+td(pct(cacheRate(r)),'num')+td(fmt(r.accounts||0),'num')+td(fmt(r.models||0),'num')+
     td(fmt(r.rate_limited||0),'num')+td(esc(r.last_seen||'-'))+'</tr>').join('') || '<tr><td colspan="14" class="muted">暂无 Provider 数据</td></tr>';
@@ -3287,17 +3266,27 @@ function renderAutobans(rows){
     td(esc(r.banned_at_text||'-'))+td(esc(isXAIPool()?r.reset_at_text:autobanResetText(r)))+td(esc(isXAIPool()?(Number(r.seconds_remaining)>=0?duration(r.seconds_remaining):'需处理'):autobanRemainingText(r)),'num')+
     td(isXAIPool()?fmt(r.last_status_code||0):pct(r.primary_used_percent),'num')+td(isXAIPool()?esc(xaiStateLabel(r.state)):pct(r.secondary_used_percent),'num')+'</tr>').join('') || '<tr><td colspan="9" class="muted">'+(isXAIPool()?'当前没有 xAI 异常账号':'当前没有被自动禁用的 Codex 账号')+'</td></tr>';
 }
+function costNote(r){return [r.legacy_usd?tr('旧版估算')+' '+money(r.legacy_usd):'',r.pending_requests?fmt(r.pending_requests)+' '+tr('笔待计价'):tr('已计价')].filter(Boolean).join(' · ')}
+function modelPriceCell(r){
+ const rate=r.base_rates,status=billLabel(r.price_status||'pending');
+ const text=rate && rate.media?tr('分项计价'):rate && r.price_status!=='free'?tr('输入')+' $'+rate.input+' · '+tr('输出')+' $'+rate.output+(rate.schedule?' · '+tr('峰时'):''):status;
+ return '<button type="button" class="rate-link" data-endpoint="'+esc(r.price_endpoint||r.provider)+'" data-model="'+esc(r.model)+'" data-status="'+esc(status)+'" data-focus="'+esc(JSON.stringify([activePage,r.price_endpoint||r.provider,r.model,r.alias]))+'">'+esc(text)+'</button>';
+}
 function renderModels(target,rows){
-  document.getElementById(target).innerHTML=rows.map(r=>'<tr>'+td(esc(r.model))+td(esc(r.alias))+td(esc(r.provider))+td(fmt(r.requests),'num')+td(compact(r.total_tokens),'num')+td(costCell(r),'num')+td(perfCell(r),'num')+td(compact(r.input_tokens),'num')+td(compact(r.output_tokens),'num')+td(compact(cacheTokens(r)),'num')+td(pct(cacheRate(r)),'num')+'</tr>').join('') || '<tr><td colspan="11" class="muted">暂无模型数据</td></tr>';
+ replaceMarkup(target,rows.map(r=>{
+ const alias=r.alias&&r.alias!==r.model?'<small>'+esc(r.alias)+'</small>':'';
+ const note=r.pending_requests?fmt(r.pending_requests)+' '+tr('笔待计价'):r.legacy_usd?tr('含旧版估算'):'';
+ return '<tr>'+td('<span class="model-name"><b>'+esc(r.model)+'</b>'+alias+'</span>')+td(esc(r.provider))+td(fmt(r.requests),'num')+td(compact(r.total_tokens),'num')+td('<span class="model-name">'+(r.pending_requests===r.requests?'—':money(r.cost_usd))+'<small>'+esc(note)+'</small></span>','num')+td(modelPriceCell(r))+td(perfCell(r),'num')+td(compact(r.input_tokens),'num')+td(compact(r.output_tokens),'num')+td(compact(cacheTokens(r)),'num')+td(pct(cacheRate(r)),'num')+'</tr>'
+ }).join('')||'<tr><td colspan="11" class="muted">'+esc(tr('暂无模型数据'))+'</td></tr>');
 }
 function renderRecent(target,rows,mode){
   document.getElementById(target).innerHTML=rows.map(r=>{
     const who=mode==='provider'?firstText(r.provider,r.source,r.auth_index,'unknown'):firstText(r.auth_index,r.source,'unknown');
-    const model=firstText(r.alias,r.model,'-');
+    const model=firstText(r.model,r.alias,'-');
     const cache=cacheTokens(r),cacheWrite=cacheWriteTokens(r);
     const price=r.cost_available||Number(r.cost_usd||0)>0?'<span class="cost-pill">'+money(r.cost_usd)+'</span>':'<span class="cost-weak">缺价格</span>';
     const statusClass=r.failed?'danger':((Number(r.status_code||200)>=400)?'warn':'ok');
-    const detail=[tierText(r.service_tier),r.price_detail||'缺价格'].filter(Boolean).join(' · ');
+    const detail=[tierText(r.service_tier),[billLabel(r.billing_status||'legacy'),r.price_detail].filter(Boolean).join(' · ')].filter(Boolean).join(' · ');
     const reasoning=r.reasoning_effort?('推理 '+r.reasoning_effort+' · '):'';
     return '<tr>'+
       td('<div class="recent-model"><div class="recent-primary"><span class="model-chip" title="'+esc(firstText(r.model,model))+'">'+esc(model)+'</span></div><span class="recent-sub" title="'+esc(who+' · '+(r.time||'-'))+'">'+esc(who)+' · '+esc(r.time||'-')+'</span></div>','recent-model')+

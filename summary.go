@@ -790,8 +790,13 @@ FROM autoban_bans
 WHERE active=1 OR released_at > 0`).Scan(&r.BanActive, &r.BanMaxChanged, &r.NextBanResetAt); err != nil {
 		return storeRevision{}, err
 	}
+	var billRevision string
+	if err := db.QueryRowContext(ctx, "SELECT revision FROM billing_epoch").Scan(&billRevision); err != nil {
+		return storeRevision{}, err
+	}
 	r.AuthFilesRevision = authFilesRevision()
 	r.Revision = strings.Join([]string{
+		"rates:" + pluginVersion + ":" + billRevision,
 		"u:" + strconv.FormatInt(r.UsageMaxID, 10),
 		"q:" + strconv.FormatInt(r.QuotaMaxID, 10),
 		"i:" + strconv.FormatInt(r.InvalidActive, 10) + ":" + strconv.FormatInt(r.InvalidMaxChanged, 10),
@@ -869,7 +874,10 @@ func (s *store) summaryOnce(ctx context.Context, window string, limit int) (map[
 	if err != nil {
 		return nil, err
 	}
-	prices := defaultModelPrices()
+	prices, err := loadLegacyCatalog(ctx, db)
+	if err != nil {
+		return nil, err
+	}
 	if err := applyCosts(ctx, db, since, &totals, prices, "codex"); err != nil {
 		return nil, err
 	}
@@ -999,17 +1007,18 @@ func (s *store) summaryOnce(ctx context.Context, window string, limit int) (map[
 			return nil, err
 		}
 	}
-	trend, err := queryTrend(ctx, db, since, label, "codex")
+	trend, codexCoverage, err := queryTrend(ctx, db, since, label, "codex")
 	if err != nil {
 		return nil, err
 	}
-	providerTrend, err := queryTrend(ctx, db, since, label, "other")
+	providerTrend, providerCoverage, err := queryTrend(ctx, db, since, label, "other")
 	if err != nil {
 		return nil, err
 	}
 	var xaiTrend []trendPoint
+	var xaiCoverage trendCoverage
 	if xaiHasUsage {
-		xaiTrend, err = queryTrend(ctx, db, since, label, "xai")
+		xaiTrend, xaiCoverage, err = queryTrend(ctx, db, since, label, "xai")
 		if err != nil {
 			return nil, err
 		}
@@ -1058,6 +1067,7 @@ func (s *store) summaryOnce(ctx context.Context, window string, limit int) (map[
 		"trend":                       trend,
 		"provider_trend":              providerTrend,
 		"xai_trend":                   xaiTrend,
+		"trend_coverage":              map[string]trendCoverage{"codex": codexCoverage, "xai": xaiCoverage, "other": providerCoverage},
 		"recent":                      recent,
 		"provider_recent":             providerRecent,
 		"xai_recent":                  xaiRecent,
@@ -1182,6 +1192,8 @@ func windowStartAt(window string, now time.Time) (int64, string) {
 }
 
 type totalsRow struct {
+	PendingRequests                 int64   `json:"pending_requests"`
+	LegacyUSD                       float64 `json:"legacy_usd"`
 	Requests                        int64   `json:"requests"`
 	Failed                          int64   `json:"failed"`
 	RateLimited                     int64   `json:"rate_limited"`
@@ -1206,6 +1218,8 @@ type totalsRow struct {
 }
 
 type accountRow struct {
+	PendingRequests                 int64    `json:"pending_requests"`
+	LegacyUSD                       float64  `json:"legacy_usd"`
 	AuthIndex                       string   `json:"auth_index"`
 	AuthID                          string   `json:"auth_id"`
 	Source                          string   `json:"source"`
@@ -1319,6 +1333,8 @@ type configuredAccount struct {
 	AuthFileMTime      int64
 	AuthSourceKind     string
 	Priority           int
+	FileProvider       string
+	FileAPIKey         bool
 	ProviderExplicit   bool
 	RuntimeRegistered  bool
 	WaitingRuntimeLoad bool
@@ -1387,6 +1403,8 @@ type quotaTriggerAccountStatus struct {
 }
 
 type providerRow struct {
+	PendingRequests       int64   `json:"pending_requests"`
+	LegacyUSD             float64 `json:"legacy_usd"`
 	MainFailureStatus     int     `json:"main_failure_status,omitempty"`
 	Provider              string  `json:"provider"`
 	Requests              int64   `json:"requests"`
@@ -1413,6 +1431,8 @@ type providerRow struct {
 }
 
 type keySummaryRow struct {
+	PendingRequests       int64   `json:"pending_requests"`
+	LegacyUSD             float64 `json:"legacy_usd"`
 	KeyID                 string  `json:"key_id"`
 	RawKeyID              string  `json:"-"`
 	Protocol              string  `json:"protocol"`
@@ -1443,25 +1463,31 @@ type keySummaryRow struct {
 }
 
 type modelRow struct {
-	Model                 string  `json:"model"`
-	Alias                 string  `json:"alias"`
-	Provider              string  `json:"provider"`
-	Requests              int64   `json:"requests"`
-	TotalTokens           int64   `json:"total_tokens"`
-	InputTokens           int64   `json:"input_tokens"`
-	OutputTokens          int64   `json:"output_tokens"`
-	ReasoningTokens       int64   `json:"reasoning_tokens"`
-	CachedTokens          int64   `json:"cached_tokens"`
-	CacheReadTokens       int64   `json:"cache_read_tokens"`
-	CacheCreationTokens   int64   `json:"cache_creation_tokens"`
-	CostUSD               float64 `json:"cost_usd"`
-	CostAvailable         bool    `json:"cost_available"`
-	UnpricedTokens        int64   `json:"unpriced_tokens,omitempty"`
-	AverageLatencyMs      float64 `json:"avg_latency_ms"`
-	AverageTTFTMs         float64 `json:"avg_ttft_ms"`
-	OutputTokensPerSecond float64 `json:"output_tokens_per_second"`
-	SlowRequests          int64   `json:"slow_requests"`
-	SlowTTFTRequests      int64   `json:"slow_ttft_requests"`
+	Endpoint              string  `json:"price_endpoint"`
+	PriceStatus           string  `json:"price_status"`
+	PendingRequests       int64   `json:"pending_requests"`
+	LegacyUSD             float64 `json:"legacy_usd"`
+	pricingProvider       string
+	Rates                 *modelRates `json:"base_rates,omitempty"`
+	Model                 string      `json:"model"`
+	Alias                 string      `json:"alias"`
+	Provider              string      `json:"provider"`
+	Requests              int64       `json:"requests"`
+	TotalTokens           int64       `json:"total_tokens"`
+	InputTokens           int64       `json:"input_tokens"`
+	OutputTokens          int64       `json:"output_tokens"`
+	ReasoningTokens       int64       `json:"reasoning_tokens"`
+	CachedTokens          int64       `json:"cached_tokens"`
+	CacheReadTokens       int64       `json:"cache_read_tokens"`
+	CacheCreationTokens   int64       `json:"cache_creation_tokens"`
+	CostUSD               float64     `json:"cost_usd"`
+	CostAvailable         bool        `json:"cost_available"`
+	UnpricedTokens        int64       `json:"unpriced_tokens,omitempty"`
+	AverageLatencyMs      float64     `json:"avg_latency_ms"`
+	AverageTTFTMs         float64     `json:"avg_ttft_ms"`
+	OutputTokensPerSecond float64     `json:"output_tokens_per_second"`
+	SlowRequests          int64       `json:"slow_requests"`
+	SlowTTFTRequests      int64       `json:"slow_ttft_requests"`
 }
 
 type trendPoint struct {
@@ -1474,6 +1500,7 @@ type trendPoint struct {
 }
 
 type recentRow struct {
+	BillingStatus       string  `json:"billing_status"`
 	Time                string  `json:"time"`
 	Provider            string  `json:"provider"`
 	AuthIndex           string  `json:"auth_index"`
@@ -1558,7 +1585,7 @@ func usageScopeSQL(scope string) string {
 
 func usageScopeSQLWithEntries(scope string, entries []providerConfigEntry) string {
 	codexAccount := "(" + codexUsageSQL + " AND NOT " + codexAPIKeyUsageSQL(entries) + ")"
-	xaiAccount := `(LOWER(COALESCE(NULLIF(provider,''), '')) = 'xai' OR LOWER(COALESCE(NULLIF(executor_type,''), '')) LIKE '%xai%')`
+	xaiAccount := `((LOWER(COALESCE(NULLIF(provider,''), '')) = 'xai' OR LOWER(COALESCE(NULLIF(executor_type,''), '')) LIKE '%xai%') AND NOT (` + apiKeyAuthTypeSQL + ` OR lower(auth_id) LIKE 'xai:apikey:%'))`
 	switch strings.ToLower(strings.TrimSpace(scope)) {
 	case "codex":
 		return codexAccount
@@ -1572,24 +1599,22 @@ func usageScopeSQLWithEntries(scope string, entries []providerConfigEntry) strin
 }
 
 func throughputSQL() string {
-	duration := `max(latency_ms, ttft_ms)`
-	valid := `output_tokens > 0 AND ` + duration + ` >= 1000 AND NOT (latency_ms = ttft_ms AND output_tokens >= 1000 AND ` + duration + ` < 5000)`
-	return `COALESCE(SUM(CASE WHEN ` + valid + ` THEN output_tokens ELSE 0 END) * 1000.0 / NULLIF(SUM(CASE WHEN ` + valid + ` THEN ` + duration + ` ELSE 0 END),0),0)`
+	return `COALESCE(SUM(speed_tokens)*1000.0/NULLIF(SUM(speed_ms),0),0)`
 }
 
 func queryOneTotals(ctx context.Context, db *sql.DB, since int64, scope string) (totalsRow, error) {
 	var row totalsRow
 	query := `
-SELECT COUNT(*), COALESCE(SUM(failed),0), COALESCE(SUM(CASE WHEN status_code=429 THEN 1 ELSE 0 END),0),
+SELECT COALESCE(SUM(request_count),0), COALESCE(SUM(failed*request_count),0), COALESCE(SUM(CASE WHEN status_code=429 THEN request_count ELSE 0 END),0),
 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0),
 COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0),
 COALESCE(SUM(total_tokens),0),
-COALESCE(AVG(CASE WHEN latency_ms > 0 THEN latency_ms END),0),
-COALESCE(AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END),0),
+COALESCE(1.0*SUM(latency_sum)/NULLIF(SUM(latency_count),0),0),
+COALESCE(1.0*SUM(ttft_sum)/NULLIF(SUM(ttft_count),0),0),
 ` + throughputSQL() + `,
-COALESCE(SUM(CASE WHEN latency_ms >= 12000 THEN 1 ELSE 0 END),0),
-COALESCE(SUM(CASE WHEN ttft_ms >= 3000 THEN 1 ELSE 0 END),0)
-FROM usage_events WHERE requested_at >= ? AND ` + usageScopeSQL(scope)
+COALESCE(SUM(slow_requests),0),
+COALESCE(SUM(slow_first),0)
+FROM usage_reporting WHERE requested_at >= ? AND ` + usageScopeSQL(scope)
 	err := db.QueryRowContext(ctx, query, since).Scan(
 		&row.Requests, &row.Failed, &row.RateLimited, &row.InputTokens, &row.OutputTokens, &row.ReasoningTokens,
 		&row.CachedTokens, &row.CacheReadTokens, &row.CacheCreationTokens, &row.TotalTokens,
@@ -1602,7 +1627,7 @@ func queryHasXAIUsage(ctx context.Context, db *sql.DB, since int64) (bool, error
 	var found int
 	err := db.QueryRowContext(ctx, `
 SELECT 1
-FROM usage_events INDEXED BY idx_usage_events_provider_requested
+FROM usage_reporting
 WHERE provider IN ('xai','XAI') AND requested_at >= ?
 LIMIT 1`, since).Scan(&found)
 	if err == sql.ErrNoRows {
@@ -1615,17 +1640,17 @@ func queryAccounts(ctx context.Context, db *sql.DB, since int64, limit int, scop
 	rows, err := db.QueryContext(ctx, `
 SELECT COALESCE(NULLIF(auth_index,''), NULLIF(auth_id,''), 'unknown') AS account_key,
 MAX(auth_id), MAX(source), MAX(provider),
-COUNT(*), COALESCE(SUM(failed),0), COALESCE(SUM(CASE WHEN status_code=429 THEN 1 ELSE 0 END),0),
+COALESCE(SUM(request_count),0), COALESCE(SUM(failed*request_count),0), COALESCE(SUM(CASE WHEN status_code=429 THEN request_count ELSE 0 END),0),
 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0),
 COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0),
 COALESCE(SUM(total_tokens),0),
-COALESCE(AVG(CASE WHEN latency_ms > 0 THEN latency_ms END),0),
-COALESCE(AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END),0),
+COALESCE(1.0*SUM(latency_sum)/NULLIF(SUM(latency_count),0),0),
+COALESCE(1.0*SUM(ttft_sum)/NULLIF(SUM(ttft_count),0),0),
 `+throughputSQL()+`,
-COALESCE(SUM(CASE WHEN latency_ms >= 12000 THEN 1 ELSE 0 END),0),
-COALESCE(SUM(CASE WHEN ttft_ms >= 3000 THEN 1 ELSE 0 END),0),
-MAX(requested_at)
-FROM usage_events
+COALESCE(SUM(slow_requests),0),
+COALESCE(SUM(slow_first),0),
+MAX(last_request_at)
+FROM usage_reporting
 WHERE requested_at >= ? AND `+usageScopeSQL(scope)+` AND (auth_index <> '' OR auth_id <> '' OR source <> '')
 GROUP BY account_key
 ORDER BY SUM(total_tokens) DESC
@@ -1691,6 +1716,7 @@ func readConfiguredXAIAccounts() []configuredAccount {
 }
 
 type configuredAuthFilesCacheState struct {
+	status   string
 	mu       sync.Mutex
 	dir      string
 	revision string
@@ -1699,22 +1725,26 @@ type configuredAuthFilesCacheState struct {
 
 var configuredAuthFilesCache configuredAuthFilesCacheState
 
-func readConfiguredAuthFiles() []configuredAccount {
+func readConfiguredAuthFiles() []configuredAccount { files, _ := accountFileInventory(); return files }
+
+func accountFileInventory() ([]configuredAccount, string) {
 	authDir := configuredAuthDir()
 	if authDir == "" {
-		return nil
+		return nil, "unreadable"
 	}
 	entries, revision, err := configuredAuthDirectorySnapshot(authDir)
 	if err != nil {
-		return nil
+		return nil, "unreadable"
 	}
 	configuredAuthFilesCache.mu.Lock()
-	if configuredAuthFilesCache.dir == authDir && configuredAuthFilesCache.revision == revision {
+	if configuredAuthFilesCache.status == "ok" && configuredAuthFilesCache.dir == authDir && configuredAuthFilesCache.revision == revision {
 		accounts := cloneConfiguredAccounts(configuredAuthFilesCache.accounts)
+		status := configuredAuthFilesCache.status
 		configuredAuthFilesCache.mu.Unlock()
-		return accounts
+		return accounts, status
 	}
 	configuredAuthFilesCache.mu.Unlock()
+	status := "ok"
 	out := make([]configuredAccount, 0, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
@@ -1722,15 +1752,18 @@ func readConfiguredAuthFiles() []configuredAccount {
 		}
 		info, err := entry.Info()
 		if err != nil {
+			status = "partial"
 			continue
 		}
 		path := filepath.Join(authDir, entry.Name())
 		raw, err := os.ReadFile(path)
 		if err != nil {
+			status = "partial"
 			continue
 		}
 		var doc map[string]any
 		if err := json.Unmarshal(raw, &doc); err != nil {
+			status = "partial"
 			continue
 		}
 		rawProvider := firstNonEmptyString(
@@ -1758,6 +1791,8 @@ func readConfiguredAuthFiles() []configuredAccount {
 			AuthFile:         authFile,
 			AuthFileMTime:    info.ModTime().Unix(),
 			AuthSourceKind:   authSourceKindFile,
+			FileProvider:     rawProvider,
+			FileAPIKey:       isFileAPIKey(doc),
 			ProviderExplicit: explicitCodexHostProvider(rawProvider) || (!isCodexAuthProvider(authType) && strings.TrimSpace(rawProvider) != ""),
 			Disabled:         boolFromAny(doc["disabled"]),
 			Expired:          boolFromAny(doc["expired"]),
@@ -1780,10 +1815,11 @@ func readConfiguredAuthFiles() []configuredAccount {
 	}
 	configuredAuthFilesCache.mu.Lock()
 	configuredAuthFilesCache.dir = authDir
+	configuredAuthFilesCache.status = status
 	configuredAuthFilesCache.revision = revision
 	configuredAuthFilesCache.accounts = cloneConfiguredAccounts(out)
 	configuredAuthFilesCache.mu.Unlock()
-	return cloneConfiguredAccounts(out)
+	return cloneConfiguredAccounts(out), status
 }
 
 func configuredAuthDirectorySnapshot(authDir string) ([]os.DirEntry, string, error) {
@@ -2321,7 +2357,9 @@ func queryLatestAccountWindowQuotaSnapshots(ctx context.Context, db *sql.DB, acc
 SELECT source_type, id, observed_at, auth_index, auth_id, source, auth_file, auth_file_mtime, ` + percentColumn + `, ` + resetColumn + `, window_presence, limit_window_seconds, reset_after_seconds
 FROM (
   SELECT 'usage' AS source_type, id, requested_at AS observed_at, lower(auth_index) AS auth_index, lower(auth_id) AS auth_id, lower(source) AS source, '' AS auth_file, 0 AS auth_file_mtime, ` + percentColumn + `, ` + resetColumn + `, '' AS window_presence, NULL AS limit_window_seconds, NULL AS reset_after_seconds
-  FROM usage_events
+  FROM (SELECT id,requested_at,auth_index,auth_id,source,primary_used_percent,secondary_used_percent,primary_reset_at,secondary_reset_at,failed,status_code FROM usage_events
+ UNION ALL SELECT id,requested_at,auth_index,auth_id,source,CASE WHEN slot=1 THEN used END,CASE WHEN slot=2 THEN used END,
+ CASE WHEN slot=1 THEN reset_at END,CASE WHEN slot=2 THEN reset_at END,0,200 FROM credential_quota_history)
   WHERE requested_at >= ?
   AND (` + trustedUsageQuotaSnapshotSQL() + `)
   AND (` + percentColumn + ` IS NOT NULL OR ` + resetColumn + ` IS NOT NULL)
@@ -3490,7 +3528,7 @@ func setProviderFailureStatuses(ctx context.Context, db *sql.DB, since int64, pr
 	if len(indexes) == 0 {
 		return nil
 	}
-	rows, err := db.QueryContext(ctx, "SELECT "+cpaProviderSQL()+" AS endpoint,status_code, COUNT(*) AS failures FROM usage_events WHERE requested_at>=? AND failed=1 AND status_code>0 AND "+usageScopeSQL("other")+" GROUP BY endpoint,status_code ORDER BY failures DESC,status_code", since)
+	rows, err := db.QueryContext(ctx, "SELECT "+cpaProviderSQL()+" AS endpoint,status_code, SUM(request_count) AS failures FROM usage_reporting WHERE requested_at>=? AND failed=1 AND status_code>0 AND "+usageScopeSQL("other")+" GROUP BY endpoint,status_code ORDER BY failures DESC,status_code", since)
 	if err != nil {
 		return err
 	}
@@ -3511,29 +3549,33 @@ func setProviderFailureStatuses(ctx context.Context, db *sql.DB, since int64, pr
 
 func queryProviders(ctx context.Context, db *sql.DB, since int64, limit int, scope string) ([]providerRow, error) {
 	entries := readConfiguredProviderEntries()
+	return queryProviderMetrics(ctx, db, entries, "requested_at >= ? AND "+usageScopeSQLWithEntries(scope, entries), []any{since}, limit)
+}
+
+func queryProviderMetrics(ctx context.Context, db *sql.DB, entries []providerConfigEntry, where string, args []any, limit int) ([]providerRow, error) {
 	configured := make(map[string]bool, len(entries))
 	for _, entry := range entries {
 		configured[normalizeAccountAlias(entry.Name)] = true
 	}
 	query := `
 SELECT ` + cpaProviderSQLWithEntries(entries) + ` AS provider_key,
-COUNT(*), COALESCE(SUM(failed),0), COALESCE(SUM(CASE WHEN status_code=429 THEN 1 ELSE 0 END),0),
+COALESCE(SUM(request_count),0), COALESCE(SUM(failed*request_count),0), COALESCE(SUM(CASE WHEN status_code=429 THEN request_count ELSE 0 END),0),
 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0),
 COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0),
 COALESCE(SUM(total_tokens),0),
-COALESCE(AVG(CASE WHEN latency_ms > 0 THEN latency_ms END),0),
-COALESCE(AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END),0),
+COALESCE(1.0*SUM(latency_sum)/NULLIF(SUM(latency_count),0),0),
+COALESCE(1.0*SUM(ttft_sum)/NULLIF(SUM(ttft_count),0),0),
 ` + throughputSQL() + `,
-COALESCE(SUM(CASE WHEN latency_ms >= 12000 THEN 1 ELSE 0 END),0),
-COALESCE(SUM(CASE WHEN ttft_ms >= 3000 THEN 1 ELSE 0 END),0),
+COALESCE(SUM(slow_requests),0),
+COALESCE(SUM(slow_first),0),
 COUNT(DISTINCT NULLIF(COALESCE(NULLIF(auth_index,''), NULLIF(auth_id,''), NULLIF(source,'')), '')),
 COUNT(DISTINCT NULLIF(model,'')),
-MAX(requested_at)
-FROM usage_events
-WHERE requested_at >= ? AND ` + usageScopeSQL(scope) + `
+MAX(last_request_at)
+FROM usage_reporting
+WHERE ` + where + `
 GROUP BY provider_key
 ORDER BY SUM(total_tokens) DESC, provider_key`
-	rows, err := db.QueryContext(ctx, query, since)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -3562,27 +3604,27 @@ func queryKeySummaries(ctx context.Context, db *sql.DB, since int64, limit int) 
 	query := `
 SELECT raw_key, protocol_key,
 COUNT(DISTINCT provider_key), GROUP_CONCAT(DISTINCT provider_key),
-COUNT(*), COALESCE(SUM(failed),0), COALESCE(SUM(CASE WHEN status_code=429 THEN 1 ELSE 0 END),0),
+COALESCE(SUM(request_count),0), COALESCE(SUM(failed*request_count),0), COALESCE(SUM(CASE WHEN status_code=429 THEN request_count ELSE 0 END),0),
 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0),
 COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0),
 COALESCE(SUM(total_tokens),0),
-COALESCE(AVG(CASE WHEN latency_ms > 0 THEN latency_ms END),0),
-COALESCE(AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END),0),
+COALESCE(1.0*SUM(latency_sum)/NULLIF(SUM(latency_count),0),0),
+COALESCE(1.0*SUM(ttft_sum)/NULLIF(SUM(ttft_count),0),0),
 ` + throughputSQL() + `,
-COALESCE(SUM(CASE WHEN latency_ms >= 12000 THEN 1 ELSE 0 END),0),
-COALESCE(SUM(CASE WHEN ttft_ms >= 3000 THEN 1 ELSE 0 END),0),
+COALESCE(SUM(slow_requests),0),
+COALESCE(SUM(slow_first),0),
 COUNT(DISTINCT NULLIF(model,'')),
-MAX(requested_at)
+MAX(last_request_at)
 FROM (
   SELECT api_key AS raw_key, ` + keyProtocolSQL() + ` AS protocol_key, ` + cpaProviderSQL() + ` AS provider_key,
     requested_at, failed, status_code, input_tokens, output_tokens, reasoning_tokens,
     cached_tokens, cache_read_tokens, cache_creation_tokens, total_tokens,
-    latency_ms, ttft_ms, output_tokens, model
-  FROM usage_events
+    request_count, latency_sum, latency_count, ttft_sum, ttft_count, slow_requests, slow_first, speed_tokens, speed_ms, last_request_at, model
+  FROM usage_reporting
   WHERE requested_at >= ? AND api_key <> ''
 ) keyed
 GROUP BY raw_key, protocol_key
-ORDER BY SUM(total_tokens) DESC, COUNT(*) DESC
+ORDER BY SUM(total_tokens) DESC, SUM(request_count) DESC
 LIMIT ?`
 	rows, err := db.QueryContext(ctx, query, since, limit)
 	if err != nil {
@@ -3698,7 +3740,7 @@ END`
 
 func providerSupportsAPIKeyEndpointName(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "codex", "claude", "gemini", "antigravity":
+	case "codex", "claude", "gemini", "gemini interactions", "antigravity", "meta", "xai", "vertex":
 		return true
 	default:
 		return false
@@ -3709,8 +3751,10 @@ func providerSQLPredicate(provider string) string {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "claude":
 		return "lower(provider) IN ('anthropic', 'claude')"
+	case "gemini interactions":
+		return "lower(provider)='gemini-interactions'"
 	case "gemini":
-		return "lower(provider) LIKE 'gemini%'"
+		return "(lower(provider) LIKE 'gemini%' AND lower(provider)<>'gemini-interactions')"
 	default:
 		return "lower(provider) = " + sqlQuote(strings.ToLower(strings.TrimSpace(provider)))
 	}
@@ -3749,15 +3793,15 @@ func queryModels(ctx context.Context, db *sql.DB, since int64, limit int, scope 
 
 func queryModelPage(ctx context.Context, db *sql.DB, providerExpr, where string, args []any, limit, offset int) ([]modelRow, error) {
 	query := `
-SELECT model, alias, ` + providerExpr + ` AS provider_key, COUNT(*), COALESCE(SUM(total_tokens),0), COALESCE(SUM(input_tokens),0),
+SELECT model, alias, ` + providerExpr + ` AS provider_key, MIN(provider), SUM(request_count), COALESCE(SUM(total_tokens),0), COALESCE(SUM(input_tokens),0),
 COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0),
 COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0),
-COALESCE(AVG(CASE WHEN latency_ms > 0 THEN latency_ms END),0),
-COALESCE(AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END),0),
+COALESCE(1.0*SUM(latency_sum)/NULLIF(SUM(latency_count),0),0),
+COALESCE(1.0*SUM(ttft_sum)/NULLIF(SUM(ttft_count),0),0),
 ` + throughputSQL() + `,
-COALESCE(SUM(CASE WHEN latency_ms >= 12000 THEN 1 ELSE 0 END),0),
-COALESCE(SUM(CASE WHEN ttft_ms >= 3000 THEN 1 ELSE 0 END),0)
-FROM usage_events
+COALESCE(SUM(slow_requests),0),
+COALESCE(SUM(slow_first),0)
+FROM usage_reporting
 WHERE ` + where + `
 GROUP BY model, alias, provider_key
 ORDER BY SUM(total_tokens) DESC, model, alias, provider_key
@@ -3771,7 +3815,7 @@ LIMIT ? OFFSET ?`
 	for rows.Next() {
 		var r modelRow
 		if err := rows.Scan(
-			&r.Model, &r.Alias, &r.Provider, &r.Requests, &r.TotalTokens, &r.InputTokens, &r.OutputTokens,
+			&r.Model, &r.Alias, &r.Provider, &r.pricingProvider, &r.Requests, &r.TotalTokens, &r.InputTokens, &r.OutputTokens,
 			&r.ReasoningTokens, &r.CachedTokens, &r.CacheReadTokens, &r.CacheCreationTokens,
 			&r.AverageLatencyMs, &r.AverageTTFTMs, &r.OutputTokensPerSecond, &r.SlowRequests, &r.SlowTTFTRequests,
 		); err != nil {
