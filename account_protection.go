@@ -243,7 +243,7 @@ func protectionCandidateFor(candidate schedulerAuthCandidate, cfg pluginConfig, 
 	}
 }
 
-func (s *store) pickProtectedAuth(ctx context.Context, db *sql.DB, candidates []schedulerAuthCandidate, cfg pluginConfig, rotationKey, affinityKey string) (schedulerAuthCandidate, error) {
+func (s *store) pickProtectedAuth(ctx context.Context, db *sql.DB, candidates []schedulerAuthCandidate, cfg pluginConfig, rotationKey, affinityKey string, selectionIDs ...string) (schedulerAuthCandidate, error) {
 	// File discovery and alias construction do not participate in reservation
 	// consistency. Keep them outside the serialized transaction.
 	configuredPlans := configuredProtectionPlanIndex(readConfiguredAuthAccounts())
@@ -287,10 +287,31 @@ func (s *store) pickProtectedAuth(ctx context.Context, db *sql.DB, candidates []
 			HTTPStatus: http.StatusServiceUnavailable,
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `
+	reservation, err := tx.ExecContext(ctx, `
 INSERT INTO account_protection_reservations (auth_id, auth_index, source, plan_type, created_at, expires_at)
-VALUES (?, ?, ?, ?, ?, ?)`, chosen.AuthID, chosen.AuthIndex, chosen.Source, chosen.PlanType, now, now+int64(cfg.AccountProtectionReservationTTLSeconds)); err != nil {
+VALUES (?, ?, ?, ?, ?, ?)`, chosen.AuthID, chosen.AuthIndex, chosen.Source, chosen.PlanType, now, now+int64(cfg.AccountProtectionReservationTTLSeconds))
+	if err != nil {
 		return schedulerAuthCandidate{}, err
+	}
+	if len(selectionIDs) > 0 && selectionIDs[0] != "" {
+		id, err := reservation.LastInsertId()
+		if err != nil {
+			return schedulerAuthCandidate{}, err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM scheduler_selections WHERE expires_at<=?", now); err != nil {
+			return schedulerAuthCandidate{}, err
+		}
+		result, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO scheduler_selections VALUES(?,?,?)", selectionIDs[0], id, now+int64(cfg.AccountProtectionReservationTTLSeconds))
+		if err != nil {
+			return schedulerAuthCandidate{}, err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return schedulerAuthCandidate{}, err
+		}
+		if count == 0 {
+			return schedulerAuthCandidate{}, context.Canceled
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return schedulerAuthCandidate{}, err
@@ -659,9 +680,38 @@ func (snapshot protectionSnapshot) usageMetric(aliases []string) int64 {
 	return tokens
 }
 
+var activePicks sync.Map
+
+func (s *store) cancelSelection(ctx context.Context, id string) error {
+	db, _, err := s.open(ctx)
+	if err != nil {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().Unix()
+	if _, err = tx.ExecContext(ctx, "DELETE FROM scheduler_selections WHERE expires_at<=?", now); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM account_protection_reservations WHERE id=(SELECT reservation_id FROM scheduler_selections WHERE selection_id=?)", id); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO scheduler_selections VALUES(?,NULL,?)", id, now+10); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func releaseProtectionReservation(ctx context.Context, db *sql.DB, rec usageRecord) error {
 	if provider := strings.TrimSpace(rec.Provider); provider != "" && !strings.EqualFold(provider, "codex") {
 		return nil
+	}
+	if rec.SelectionID != "" {
+		_, err := db.ExecContext(ctx, "DELETE FROM account_protection_reservations WHERE id=(SELECT reservation_id FROM scheduler_selections WHERE selection_id=?)", rec.SelectionID)
+		return err
 	}
 	rows, err := db.QueryContext(ctx, `
 SELECT id, auth_id, auth_index, source

@@ -87,7 +87,7 @@ const (
 )
 
 var (
-	pluginVersion    = "0.1.45"
+	pluginVersion    = "0.1.46"
 	pluginAuthor     = "Codex Token Usage Contributors"
 	pluginRepository = "https://github.com/zhumengling/codex-token-usage"
 )
@@ -137,9 +137,10 @@ type configField struct {
 }
 
 type capabilities struct {
-	UsagePlugin   bool `json:"usage_plugin"`
-	ManagementAPI bool `json:"management_api"`
-	Scheduler     bool `json:"scheduler"`
+	SchedulerPickCancel bool `json:"scheduler_pick_cancel,omitempty"`
+	UsagePlugin         bool `json:"usage_plugin"`
+	ManagementAPI       bool `json:"management_api"`
+	Scheduler           bool `json:"scheduler"`
 }
 
 type lifecycleRequest struct {
@@ -299,6 +300,7 @@ func (e *schedulerRejectError) Error() string {
 }
 
 type usageRecord struct {
+	SelectionID     string              `json:"SelectionID"`
 	Provider        string              `json:"Provider"`
 	ExecutorType    string              `json:"ExecutorType"`
 	Model           string              `json:"Model"`
@@ -447,8 +449,16 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		if err := configurePlugin(request); err != nil {
 			return nil, err
 		}
+		var protocol struct {
+			Version int `json:"schema_version"`
+		}
+		_ = json.Unmarshal(request, &protocol)
+		version := 1
+		if protocol.Version >= 11 {
+			version = 11
+		}
 		return okJSON(pluginRegisterResponse{
-			SchemaVersion: 1,
+			SchemaVersion: version,
 			Metadata: pluginMetadata{
 				Name:             "CPA Token Usage",
 				Version:          pluginVersion,
@@ -457,7 +467,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 				Logo:             "",
 				ConfigFields:     pluginConfigFields(),
 			},
-			Capabilities: capabilities{UsagePlugin: true, ManagementAPI: true, Scheduler: true},
+			Capabilities: capabilities{SchedulerPickCancel: version >= 11, UsagePlugin: true, ManagementAPI: true, Scheduler: true},
 		})
 	case "management.register":
 		return okJSON(managementRegistrationResponse{
@@ -494,6 +504,22 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 			return errorEnvelope("usage_write_failed", "Could not persist usage record"), nil
 		}
 		return okJSON(map[string]any{"stored": true})
+	case "scheduler.pick.cancel":
+		var notice struct {
+			ID string `json:"selection_id"`
+		}
+		if err := json.Unmarshal(request, &notice); err != nil || notice.ID == "" {
+			return errorEnvelope("invalid_selection", "selection_id required"), nil
+		}
+		if cancel, ok := activePicks.Load(notice.ID); ok {
+			cancel.(context.CancelFunc)()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := globalStore.cancelSelection(ctx, notice.ID); err != nil {
+			return nil, err
+		}
+		return okJSON(struct{}{})
 	case "scheduler.pick":
 		var req schedulerPickRequest
 		if err := json.Unmarshal(request, &req); err != nil {
@@ -502,6 +528,10 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		mustHandle := schedulerPickRequiresPlugin(req)
 		ctx, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
 		defer cancel()
+		if id, ok := req.Options.Metadata["selection_id"].(string); ok && id != "" {
+			activePicks.Store(id, cancel)
+			defer activePicks.Delete(id)
+		}
 		resp, err := globalStore.pickAuth(ctx, req)
 		if err != nil {
 			var reject *schedulerRejectError
@@ -4560,7 +4590,8 @@ func (s *store) pickAuthOnce(ctx context.Context, req schedulerPickRequest) (sch
 		affinityKey = schedulerAffinityKey(req, "codex")
 	}
 	if protectionCfg.AccountProtectionEnabled {
-		chosen, err := s.pickProtectedAuth(ctx, db, available, protectionCfg, rotationKey, affinityKey)
+		selectionID, _ := req.Options.Metadata["selection_id"].(string)
+		chosen, err := s.pickProtectedAuth(ctx, db, available, protectionCfg, rotationKey, affinityKey, selectionID)
 		if err != nil {
 			return schedulerPickResponse{Handled: false}, err
 		}

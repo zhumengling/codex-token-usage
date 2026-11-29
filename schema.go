@@ -71,6 +71,15 @@ CREATE TABLE IF NOT EXISTS account_protection_reservations (
 );
 CREATE INDEX IF NOT EXISTS idx_account_protection_reservations_expiry ON account_protection_reservations(expires_at);
 CREATE INDEX IF NOT EXISTS idx_account_protection_reservations_auth ON account_protection_reservations(auth_index, auth_id, source, expires_at);
+CREATE TABLE IF NOT EXISTS scheduler_selections (
+  selection_id TEXT PRIMARY KEY,
+  reservation_id INTEGER,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scheduler_selections_expiry ON scheduler_selections(expires_at);
+CREATE TRIGGER IF NOT EXISTS scheduler_forget_reservation AFTER DELETE ON account_protection_reservations
+BEGIN DELETE FROM scheduler_selections WHERE reservation_id=OLD.id; END;
+CREATE INDEX IF NOT EXISTS idx_scheduler_selections_reservation ON scheduler_selections(reservation_id);
 CREATE TABLE IF NOT EXISTS xai_account_states (
   state_key TEXT PRIMARY KEY,
   auth_id TEXT NOT NULL DEFAULT '',

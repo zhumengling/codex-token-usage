@@ -42,6 +42,7 @@ const cpaStoragePrefix='enc::v1::';
 const cpaSecureStorageSalt='cli-proxy-api-webui::secure-storage';
 let lastData=null;
 let activeProviderReport=null;
+let failedReportProvider='';
 let providerBudgetSaving=false;
 let accountPage=1;
 let accountPageSize=25;
@@ -77,6 +78,24 @@ let loading=false;
 let summaryAbortController=null;
 let summaryStaleRefreshTimer=null;
 const summaryWindowCache=new Map();
+const rememberKeyEl=document.getElementById('remember-key');
+const deviceKey='cpa_token_usage_device_key';
+const rememberPreference='cpa_token_usage_remember';
+let ignoreHostKey=safeStorageGet(safeLocalStorage(),'cpa_token_usage_manual_login')==='1';
+rememberKeyEl.checked=safeStorageGet(safeLocalStorage(),rememberPreference)!=='0';
+rememberKeyEl.onchange=()=>{
+  safeStorageSet(safeLocalStorage(),rememberPreference,rememberKeyEl.checked?'1':'0');
+  if(!rememberKeyEl.checked)safeStorageRemove(safeLocalStorage(),deviceKey);
+  else load(false,false,{abortPrevious:true});
+};
+document.getElementById('forget-key').onclick=()=>{
+  ignoreHostKey=true;
+  safeStorageSet(safeLocalStorage(),'cpa_token_usage_manual_login','1');
+  safeStorageRemove(safeLocalStorage(),deviceKey);
+  safeStorageRemove(safeSessionStorage(),'cpa_token_usage_key');
+  keyEl.value='';
+  location.reload();
+};
 const saved=managementKey(); if(saved) keyEl.value=saved;
 selectedProviders=loadSelectedProviders();
 initLanguageControl();
@@ -195,7 +214,7 @@ async function quotaActivationJSON(url,options={}){
   const headers=quotaActivationHeaders();if(!headers)throw new Error('management_key_required');
   const res=await fetch(url,Object.assign({},options,{headers:Object.assign({},headers,options.headers||{})}));
   let body={};try{body=await res.json()}catch(e){}
-  if(res.status===401)rejectManagementKey(managementKey());
+  if(res.status===401)rejectManagementKey(headers.Authorization.slice(7));
   if(!res.ok)throw new Error(body.message||body.error||('HTTP '+res.status));
   return body;
 }
@@ -409,12 +428,20 @@ function initBatchProxyControl(){
   batchProxyModal.addEventListener('click',e=>{if(e.target===batchProxyModal)closeBatchProxyModal()});
   document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!batchProxyModal.hidden)closeBatchProxyModal()});
 }
+let retryImportIndexes=[];
+let retryImportText='';
+function resetImportRetry(){
+  retryImportIndexes=[];retryImportText='';
+  document.getElementById('auth-import-retry').hidden=true;
+}
 function initAuthImportControl(){
+  document.getElementById('auth-import-retry').onclick=()=>commitAuthImport(true);
+  authImportTextEl.addEventListener('input',resetImportRetry);
   document.getElementById('auth-import-open').onclick=openAuthImportModal;
   document.getElementById('auth-import-close').onclick=closeAuthImportModal;
   document.getElementById('auth-import-clear').onclick=clearAuthImport;
   document.getElementById('auth-import-preview').onclick=previewAuthImport;
-  document.getElementById('auth-import-commit').onclick=commitAuthImport;
+  document.getElementById('auth-import-commit').onclick=()=>commitAuthImport(false);
   document.getElementById('auth-import-files').onchange=readAuthImportFiles;
   authImportModal.addEventListener('click',e=>{if(e.target===authImportModal)closeAuthImportModal()});
   document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!authImportModal.hidden)closeAuthImportModal()});
@@ -474,6 +501,7 @@ function openAuthImportModal(){
 }
 function closeAuthImportModal(){authImportModal.hidden=true}
 function clearAuthImport(){
+  resetImportRetry();
   authImportTextEl.value='';
   document.getElementById('auth-import-files').value='';
   authImportResultsEl.innerHTML='';
@@ -524,8 +552,8 @@ function managementKey(){
   const rejected=recentRejectedManagementKey();
   let key=typed;
   if(!key){
-    for(const candidate of [cpaStoredManagementKey(),safeStorageGet(safeSessionStorage(),'cpa_token_usage_key')]){
-      const value=firstText(candidate);
+    for(const candidate of [safeStorageGet(safeSessionStorage(),'cpa_token_usage_key'),rememberKeyEl.checked&&safeStorageGet(safeLocalStorage(),deviceKey),!ignoreHostKey&&cpaStoredManagementKey()]){
+      const value=candidate?firstText(candidate):'';
       if(value&&value!==rejected){key=value;break}
     }
   }
@@ -551,6 +579,8 @@ function recentRejectedManagementKey(){
   return key;
 }
 function rejectManagementKey(key){
+  if(!key||keyEl.value!==key)return;
+  if(safeStorageGet(safeLocalStorage(),deviceKey)===key)safeStorageRemove(safeLocalStorage(),deviceKey);
   if(key)safeStorageSet(safeSessionStorage(),'cpa_token_usage_rejected_key',key);
   if(key)safeStorageSet(safeSessionStorage(),'cpa_token_usage_rejected_at',String(Date.now()));
   safeStorageRemove(safeSessionStorage(),'cpa_token_usage_key');
@@ -1622,6 +1652,7 @@ function setAuthImportStatus(text,tone){
   if(tone)authImportStatusEl.classList.add(tone);
 }
 async function readAuthImportFiles(e){
+  resetImportRetry();
   const files=Array.from((e.target&&e.target.files)||[]);
   if(!files.length)return;
   setAuthImportStatus('正在读取 '+files.length+' 个文件...','');
@@ -1639,31 +1670,39 @@ function authImportKey(){
   return key;
 }
 function setAuthImportBusy(busy){
+  document.getElementById('auth-import-retry').disabled=busy;
+  authImportTextEl.readOnly=busy;
   document.getElementById('auth-import-preview').disabled=busy;
   document.getElementById('auth-import-commit').disabled=busy;
   document.getElementById('auth-import-clear').disabled=busy;
   document.getElementById('auth-import-files').disabled=busy;
 }
-async function requestAuthImport(url){
+async function requestAuthImport(url,onlyIndexes){
   const text=authImportTextEl.value.trim();
   if(!text){setAuthImportStatus('请先粘贴或选择账号文件。','warn');return null}
   const key=authImportKey();if(!key)return null;
-  const res=await fetch(url,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({text:text,overwrite:document.getElementById('auth-import-overwrite').checked})});
+  const res=await fetch(url,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({text:text,only_indexes:onlyIndexes,overwrite:document.getElementById('auth-import-overwrite').checked})});
   const body=await readResponseBody(res);
   if(!res.ok){if(res.status===401)rejectManagementKey(key);const parsed=parseJSONBody(body);throw new Error(firstText(parsed.message,parsed.error,'HTTP '+res.status))}
   return parseJSONBody(body);
 }
 async function previewAuthImport(){
+  resetImportRetry();
   setAuthImportBusy(true);setAuthImportStatus('正在识别账号格式...','');
   try{const result=await requestAuthImport(managementAuthImportPreviewApi);if(!result)return;renderAuthImportResults(result);setAuthImportStatus('识别完成：'+fmt(result.detected||0)+' 个账号，跳过 '+fmt(result.skipped||0)+' 项。',(result.detected||0)?'ok':'warn')}
   catch(e){setAuthImportStatus('识别失败：'+e.message,'bad')}
   finally{setAuthImportBusy(false)}
 }
-async function commitAuthImport(){
+async function commitAuthImport(retry=false){
+  if(retry&&(!retryImportIndexes.length||authImportTextEl.value!==retryImportText)){resetImportRetry();return}
   if(!confirm(tr('确认将识别出的账号写入 CPA 认证文件？')))return;
   setAuthImportBusy(true);setAuthImportStatus('正在转换并导入 CPA...','');
   try{
-    const result=await requestAuthImport(managementAuthImportCommitApi);if(!result)return;
+    const result=await requestAuthImport(managementAuthImportCommitApi,retry?retryImportIndexes:undefined);if(!result)return;
+    retryImportIndexes=(result.items||[]).filter(item=>item.outcome==='failed').map(item=>item.index);
+    retryImportText=retryImportIndexes.length?authImportTextEl.value:'';
+    document.getElementById('auth-import-retry').hidden=!retryImportIndexes.length;
+    document.getElementById('auth-import-overwrite').checked=false;
     renderAuthImportResults(result);
     const tone=(result.failed||0)?'warn':'ok';
     setAuthImportStatus('导入完成：成功 '+fmt(result.imported||0)+'，跳过 '+fmt(result.skipped||0)+'，失败 '+fmt(result.failed||0)+'。',tone);
@@ -1673,12 +1712,17 @@ async function commitAuthImport(){
 }
 function renderAuthImportResults(result){
   const items=result.items||[];
-  const rows=items.map(item=>{
+  const renderItem=item=>{
     const warnings=(item.warnings||[]).map(v=>'<span class="auth-import-warning">'+esc(v)+'</span>').join('');
-    const state=item.existing?'<span class="pill warn">已存在</span>':'<span class="pill ok">可导入</span>';
+    const state=item.outcome?'':item.existing?'<span class="pill warn">已存在</span>':'<span class="pill ok">可导入</span>';
     const refresh=item.has_refresh_token?'<span class="pill ok">可刷新</span>':'<span class="pill danger">无 RT</span>';
     return '<div class="auth-import-result"><div><b>'+esc(item.email||item.file_name||'unknown')+'</b><span>'+esc(item.file_name||'-')+'</span></div><div class="auth-import-result-meta"><span class="pill">'+esc(item.source_format||'generic')+'</span><span class="pill">'+esc(item.plan_type||'unknown')+'</span>'+refresh+state+'</div><div class="auth-import-warnings">'+warnings+'</div></div>';
-  }).join('');
+  };
+  const groups=[['imported','成功'],['skipped','跳过'],['failed','失败']];
+  const rows=items.some(item=>item.outcome)?groups.map(([status,label])=>{
+    const group=items.filter(item=>item.outcome===status);
+    return group.length?'<h3>'+esc(tr(label))+' ('+group.length+')</h3>'+group.map(renderItem).join(''):'';
+  }).join(''):items.map(renderItem).join('');
   const errors=(result.errors||[]).map(v=>'<div class="auth-import-error">'+esc(v)+'</div>').join('');
   authImportResultsEl.innerHTML=rows+errors||'<div class="invalid-auth-empty">没有识别到可导入账号。</div>';
 }
@@ -1887,12 +1931,18 @@ function providerPageHTML(name){
       '<section class="section"><h2><span>Token 结构</span><span class="mini">'+esc(name)+'</span></h2><div class="section-body"><div class="mix" id="'+id+'-mix"></div></div></section>'+
     '</div>'+
     '<section class="section" style="margin-top:8px" id="'+id+'-quota" hidden><h2><span>Codex 上游额度</span><span class="mini">来自上游响应，不是本地 Token 统计</span></h2><div class="section-body"><div class="cards" id="'+id+'-quota-windows"></div></div></section>'+
-    '<section class="section" style="margin-top:8px"><h2><span>供应商运营</span><button type="button" id="'+id+'-edit-budget">编辑共享预算</button></h2><div class="section-body"><p class="muted" id="'+id+'-report-status" role="status"></p><div class="cards" id="'+id+'-report-cards"></div><h3>费用与用量趋势</h3><div class="scroll model-table-wrap" style="max-height:320px"><table><thead><tr><th>时间</th><th>请求</th><th>总 Token</th><th>估算费用</th><th>未定价 Token</th></tr></thead><tbody id="'+id+'-report-trend"></tbody></table></div></div></section>'+
+    '<section class="section" style="margin-top:8px"><h2><span>供应商运营</span><button type="button" id="'+id+'-edit-budget">编辑共享预算</button></h2><div class="section-body"><p class="muted" id="'+id+'-report-status" role="status"></p><div class="cards" id="'+id+'-report-cards"></div><h3>费用与用量趋势</h3><p class="muted" id="'+id+'-trend-range"></p><div class="scroll model-table-wrap" style="max-height:320px"><table><thead><tr><th>时间</th><th>请求</th><th>总 Token</th><th>估算费用</th><th>未定价 Token</th></tr></thead><tbody id="'+id+'-report-trend"></tbody></table></div></div></section>'+
     '<section class="section" style="margin-top:8px"><h2><span>模型排行</span><span class="mini">'+esc(name)+'</span></h2><div class="scroll model-table-wrap"><table><thead><tr><th>模型</th><th>别名</th><th>Provider</th><th>请求</th><th>总 Token</th><th>费用</th><th>性能</th><th>输入</th><th>输出</th><th>缓存</th><th>缓存率</th></tr></thead><tbody id="'+id+'-models"></tbody></table></div></section>'+
-    '<section class="section" style="margin-top:8px"><h2><span>最近请求</span><span class="mini">'+esc(name)+' 最近 30 条</span></h2><div class="scroll recent-table-wrap"><table><thead><tr><th>模型</th><th>耗时</th><th>Tokens</th><th>费用</th><th>详情</th></tr></thead><tbody id="'+id+'-recent"></tbody></table></div></section>'+
+    '<section class="section" style="margin-top:8px"><h2><span>最近请求</span><button type="button" id="'+id+'-recent-filter">全部请求 · 只看失败</button></h2><div class="scroll recent-table-wrap"><table><thead><tr><th>模型</th><th>耗时</th><th>Tokens</th><th>费用</th><th>详情</th></tr></thead><tbody id="'+id+'-recent"></tbody></table></div></section>'+
     '<div class="pager" id="'+id+'-report-pages"></div></section>';
 }
 const i18nEn={
+  '在本机记住':'Remember on this device','忘记此设备':'Forget this device','需要处理':'Needs attention',
+  '密钥保存在此浏览器，同源页面脚本可读取':'The key is stored in this browser and can be read by scripts on the same origin.',
+  '查看失败请求':'View failed requests','仅重试失败项':'Retry failed items only','最近有效额度观测':'Last valid quota observation',
+  '仅失败 · 显示全部':'Failures only · Show all','全部请求 · 只看失败':'All requests · Show failures',
+  '仅显示最近 240 个时间桶，全期总计见上方':'Showing the latest 240 intervals. Totals cover the full period.',
+  '用量写入失败':'Usage write failures','账号状态更新失败':'Account state update failures',
   '供应商运营':'Provider operations',
   '编辑共享预算':'Edit shared budget',
   '费用与用量趋势':'Cost and usage over time',
@@ -2617,7 +2667,8 @@ async function load(forceRefresh=false,syncRefresh=false,options={}){
   const st=document.getElementById('status'); st.textContent=lastData&&options.keepExisting?tr('正在更新当前窗口...'):tr('加载中...');
   try{
     const data=await fetchSummary(win,key,forceRefresh,syncRefresh,controller.signal);
-    if(controller!==summaryAbortController)return;
+    if(controller!==summaryAbortController||keyEl.value!==key)return;
+    if(rememberKeyEl.checked)safeStorageSet(safeLocalStorage(),deviceKey,key);
     lastData=data;
     summaryWindowCache.set(summaryWindowCacheKey(win),data);
     renderAll();
@@ -2660,6 +2711,7 @@ function renderAll(){
   renderProviderPage(data);
   renderProviderTabsAndPages(data);
   renderOpenManagementModals();
+  renderAttention(data);
   applyLocale();
 }
 function renderOpenManagementModals(){
@@ -2776,7 +2828,7 @@ function providerQuotaWindowPresentation(window,now,requests){
   const expiry=Number(window.expires_at||reset||(observed>0?observed+86400:0));
   const expired=expiry>0&&expiry<=now;
   const detail=[observed>0?tr('观测时间')+' '+new Date(observed*1000).toLocaleString():'',tr(resetText(reset))];
-  if(expired)detail.unshift(tr('额度快照已过期'));
+  detail.unshift(tr(expired?'额度快照已过期':'有效'));
   return {value:pct(window.used_percent),detail:detail.filter(Boolean).join(' · '),expired};
 }
 function renderProviderQuota(data,name,id){
@@ -2787,7 +2839,8 @@ function renderProviderQuota(data,name,id){
   windows.innerHTML='';
   if(!quota)return;
   const now=Date.now()/1000;
-  windows.innerHTML=[['primary','主额度窗口'],['secondary','次额度窗口']].map(([slot,label])=>{
+  const displayTime=stamp=>stamp?new Date(stamp*1000).toLocaleString():'—';
+  windows.innerHTML='<div class="metric">'+esc(tr('最近请求'))+' '+esc(displayTime(quota.last_request_at))+'<br>'+esc(tr('最近有效额度观测'))+' '+esc(displayTime(quota.last_observed_at))+'</div>'+[['primary','主额度窗口'],['secondary','次额度窗口']].map(([slot,label])=>{
     const current=(data.providers||[]).find(row=>providerEquals(row,name));
     const entry=providerQuotaWindowPresentation(quota[slot],now,current&&current.requests);
     return '<div class="metric" style="--accent:var(--cyan)"><div class="label">'+esc(tr(label))+'</div><div class="'+(entry.expired?'sub':'value')+'">'+esc(entry.value)+'</div><div class="sub">'+esc(entry.detail)+'</div></div>';
@@ -2821,6 +2874,39 @@ function renderSingleProviderPage(data,name){
   renderTokenMix(id+'-mix',p);
   renderProviderQuota(data,name,id);
 }
+function showProviderFailures(name){
+  if(!selectedProviders.includes(name)){selectedProviders.push(name);saveSelectedProviders()}
+  failedReportProvider=name;
+  activeProviderReport?.controller?.abort();
+  activeProviderReport=null;
+  renderProviderTabsAndPages(lastData);
+  switchPage(providerID(name));
+  document.getElementById(providerID(name)+'-recent')?.closest('section')?.scrollIntoView();
+}
+function renderAttention(data){
+  const container=document.getElementById('attention-items');
+  container.replaceChildren();
+  function add(message,provider){
+    const row=document.createElement('p');
+    row.textContent=message+' ';
+    if(provider){
+      const action=document.createElement('button');
+      action.textContent=tr('查看失败请求');action.onclick=()=>showProviderFailures(provider);row.append(action);
+    }
+    container.append(row);
+  }
+  for(const alert of data.alerts||[]){
+    const provider=alert.type==='provider_error_rate'&&(data.providers||[]).find(item=>item.provider===alert.target);
+    const status=provider?.main_failure_status;
+    add([data.window,tr(alert.message),alert.target,tr(alert.detail||''),status?'HTTP '+status:''].filter(Boolean).join(' · '),provider?.provider);
+  }
+  const ingestion=data.diagnostics?.database?.ingestion||{};
+  if(ingestion.write_failures)add(tr('用量写入失败')+' · '+fmt(ingestion.write_failures));
+  if(ingestion.state_update_failures)add(tr('账号状态更新失败')+' · '+fmt(ingestion.state_update_failures));
+  const count=container.childElementCount;
+  document.getElementById('attention').hidden=!count;
+  document.getElementById('attention-count').textContent=String(count);
+}
 async function loadActiveProviderReport(force=false){
   const provider=lastData&&(lastData.providers||[]).find(row=>providerID(row.provider)===activePage);
   if(!provider)return;
@@ -2836,7 +2922,7 @@ async function loadActiveProviderReport(force=false){
   const controller=new AbortController();
   state.controller=controller;
   setProviderReportStatus(state,'正在加载供应商报表...');
-  const params=new URLSearchParams({provider:state.provider,window:state.window,model_page:state.modelPage,recent_page:state.recentPage});
+  const params=new URLSearchParams({provider:state.provider,window:state.window,model_page:state.modelPage,recent_page:state.recentPage,recent_status:failedReportProvider===state.provider?'failed':'all'});
   try{
     const response=await fetch(providerReportApi+'?'+params,{headers:{Authorization:'Bearer '+managementKey(),Accept:'application/json'},signal:controller.signal});
     if(!response.ok)throw new Error(String(response.status));
@@ -2867,6 +2953,9 @@ function renderProviderReport(state){
   edit.disabled=!report||providerBudgetSaving;
   edit.onclick=()=>editProviderBudget(state);
   if(!report)return;
+  const toggle=document.getElementById(id+'-recent-filter');
+  toggle.textContent=tr(failedReportProvider===state.provider?'仅失败 · 显示全部':'全部请求 · 只看失败');
+  toggle.onclick=()=>{failedReportProvider=failedReportProvider===state.provider?'':state.provider;state.recentPage=1;loadActiveProviderReport(true)};
   const budget=report.budget||{};
   const budgetLabels={not_configured:'未设置预算',invalid_config:'预算配置无效',warning:'接近预算',over:'达到或超过预算',under:'预算内',incomplete:'估算不完整'};
   const budgetText=budget.limit_usd>0?money(budget.cost_usd)+' / '+money(budget.limit_usd):tr(budgetLabels[budget.status]);
@@ -2874,6 +2963,7 @@ function renderProviderReport(state){
   const card=(label,value,detail='',tone='')=>'<div class="metric"><div class="label">'+esc(label)+'</div><div class="value '+tone+'">'+esc(value)+'</div><div class="sub">'+esc(detail)+'</div></div>';
   const statusLabels={ok:'成功','401':'HTTP 401','402':'HTTP 402','403':'HTTP 403','429':'HTTP 429','5xx':'HTTP 5xx',other:'其他状态'};
   document.getElementById(id+'-report-cards').innerHTML=card(tr('共享月预算'),budgetText,details,budget.status==='over'?'bad':budget.status==='warning'?'warn':'')+Object.keys(statusLabels).map(status=>card(tr(statusLabels[status]),fmt((report.statuses||{})[status]))).join('');
+  document.getElementById(id+'-trend-range').textContent=[report.trend_start,report.trend_end].filter(Boolean).join(' — ')+(report.trend_truncated?' · '+tr('仅显示最近 240 个时间桶，全期总计见上方'):'');
   document.getElementById(id+'-report-trend').innerHTML=(report.trend||[]).slice().reverse().map(point=>'<tr><td>'+esc(point.bucket)+'</td><td>'+fmt(point.requests)+'</td><td>'+compact(point.total_tokens)+'</td><td>'+esc(money(point.cost_usd))+'</td><td>'+compact(point.unpriced_tokens)+'</td></tr>').join('')||'<tr><td colspan="5">'+esc(tr('暂无趋势数据'))+'</td></tr>';
   renderModels(id+'-models',report.models||[]);
   renderRecent(id+'-recent',report.recent||[],'provider');
@@ -2905,11 +2995,10 @@ async function editProviderBudget(state){
     const current=await fetch(providerBudgetConfigApi,{headers,cache:'no-store'});
     if(!current.ok)throw new Error();
     const config=await current.json();
-    const budgets=Object.assign(Object.create(null),config.provider_budgets_usd||{});
-    if((Number(budgets[state.provider])||0)!==previous){setProviderReportStatus(state,'其他管理员已更新此预算，请刷新后重试');return}
-    if(amount>0)budgets[state.provider]=amount;
-    else delete budgets[state.provider];
-    const update=await fetch(providerBudgetConfigApi,{method:'PATCH',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({provider_budgets_usd:budgets})});
+    const field='provider_budget_usd.'+state.provider;
+    const currentLimit=config[field]??(config.provider_budgets_usd||{})[state.provider];
+    if((Number(currentLimit)||0)!==previous){setProviderReportStatus(state,'其他管理员已更新此预算，请刷新后重试');return}
+    const update=await fetch(providerBudgetConfigApi,{method:'PATCH',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({[field]:amount})});
     if(!update.ok)throw new Error();
     setProviderReportStatus(state,'共享预算已保存，稍后生效');
     if(activeProviderReport===state)setTimeout(()=>{if(activeProviderReport===state)loadActiveProviderReport(true)},1200);

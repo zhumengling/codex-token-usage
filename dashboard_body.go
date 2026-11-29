@@ -8,6 +8,8 @@ const dashboardBody = `</style>
     <div><h1>CPA Token Usage</h1><div class="hint" id="pool-hero-hint">按账号聚合 CPA usage：Token 消耗、缓存率、请求健康、账号当前上报的动态额度窗口和最近异常。</div></div>
     <div class="controls">
       <input id="key" class="fallback-key" type="password" autocomplete="current-password" aria-label="CPA 管理密码备用输入" placeholder="管理密钥备用输入">
+      <label title="密钥保存在此浏览器，同源页面脚本可读取"><input id="remember-key" type="checkbox" checked>在本机记住</label>
+      <button id="forget-key" type="button" class="ghost">忘记此设备</button>
       <button id="auth-import-open" class="ghost" type="button">账号 JSON 导入</button>
       <button id="batch-proxy-open" class="ghost" type="button">批量写入代理</button>
       <button id="quota-activation-open" class="ghost" type="button">一次性启动额度窗口</button>
@@ -18,6 +20,7 @@ const dashboardBody = `</style>
     </div>
   </div>
   <div id="status" class="status" role="status" aria-live="polite"></div>
+  <details class="section" id="attention" hidden><summary>需要处理 <span id="attention-count"></span></summary><div class="section-body" id="attention-items"></div></details>
   <div class="tabs" role="tablist" aria-label="统计页面">
     <div class="tab-strip" id="tab-strip">
       <button class="tab active" data-target="codex" role="tab" aria-selected="true">Codex 账号池<span class="tab-count" id="tab-codex-count">-</span></button>
@@ -103,6 +106,7 @@ const dashboardBody = `</style>
     <div class="modal-actions">
       <button id="auth-import-clear" class="ghost" type="button">清空</button>
       <button id="auth-import-preview" class="ghost" type="button">识别预览</button>
+      <button id="auth-import-retry" type="button" hidden>仅重试失败项</button>
       <button id="auth-import-commit" type="button">导入 CPA</button>
     </div>
   </div>

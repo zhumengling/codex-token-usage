@@ -2,7 +2,9 @@
 
 CPA Token Usage is a CLIProxyAPI plugin for Codex account operation dashboards and AI provider usage analytics.
 
-Current version: `0.1.44`
+Current version: `0.1.46`
+
+The dashboard remembers a verified management key in this browser by default. Uncheck the option on shared devices or use “忘记此设备” to clear it. Same-origin scripts can read browser storage.
 
 ## Features
 
@@ -126,7 +128,7 @@ Quota trigger defaults to off and is not recommended for large account pools. `p
 ## Provider Operations and Budgets
 
 - `GET /v0/management/plugins/codex-token-usage/provider-report?provider=<exact-provider-id>&window=24h&model_page=1&recent_page=1` requires CPA Management authentication. Use the exact `providers[].provider` value from the summary API. The response includes `totals`, `statuses`, hourly or daily `trend`, `models` (20 per page), `recent` (30 per page), page flags, and `budget`.
-- Set a budget from the provider page or in CPA's `provider_budgets_usd` mapping; leave the amount blank in the dashboard to remove it. It is saved on the server and shared by all management clients. CPA replaces the budget mapping as a whole when patching it; avoid editing budgets simultaneously from different sessions.
+- Set a budget from the provider page or in CPA's `provider_budgets_usd` mapping; leave the amount blank in the dashboard to remove it. It is saved on the server and shared by all management clients. The dashboard patches a separate `provider_budget_usd.<exact provider ID>` field for each provider. This overrides its legacy mapping entry. A zero override removes that provider’s budget.
 - Budgets use the CPA server's local calendar month regardless of the selected report window. The dashboard warns at 80% and marks the budget reached at 100%. Unpriced tokens are reported separately. Cost uses current model prices and retained usage; configure at least 31 days of usage retention to cover a full calendar month. Estimates are not upstream charges or balances. Budgets do not send requests or alerts and do not block traffic.
 
 ## One-shot quota-window activation
@@ -204,11 +206,11 @@ go test ./...
 Release assets are named in the CLIProxyAPI plugin store format:
 
 ```text
-codex-token-usage_0.1.45_linux_amd64.zip
-codex-token-usage_0.1.45_linux_arm64.zip
-codex-token-usage_0.1.45_windows_amd64.zip
-codex-token-usage_0.1.45_darwin_amd64.zip
-codex-token-usage_0.1.45_darwin_arm64.zip
+codex-token-usage_0.1.46_linux_amd64.zip
+codex-token-usage_0.1.46_linux_arm64.zip
+codex-token-usage_0.1.46_windows_amd64.zip
+codex-token-usage_0.1.46_darwin_amd64.zip
+codex-token-usage_0.1.46_darwin_arm64.zip
 checksums.txt
 ```
 

@@ -25,7 +25,13 @@ jobs:
         run: go test -race ./...
       - name: Vet
         run: go vet ./...
+      - name: Install browser test runtime
+        run: |
+          python -m pip install playwright==1.56.0
+          python -m playwright install --with-deps chromium
       - name: Verify native CPA compatibility
+        env:
+          CPA_BROWSER_TEST_PYTHON: python
         run: |
           fixture_dir="$(mktemp -d)"
           while read -r version sha256; do
@@ -39,8 +45,9 @@ jobs:
           done <<'RELEASES'
           8.0.76 3cdd1218e8e7566613d98f393e4d9f5fd96043dc0f1cc568358646d3dd9eefd0
           8.0.77 1a7ea3f968c414ed9839facfdb1c0efe34cf3038b75b2e118db143d04de1aeb3
+          8.1.8 3043da238fe86cd336dc8d30eed727a0ce3e0d30c7f9ee014a50576b2f11c6c8
           RELEASES
           bash ./build.sh
-          CPA_TEST_BINARIES="$fixture_dir/8.0.76/cli-proxy-api:$fixture_dir/8.0.77/cli-proxy-api" \
+          CPA_TEST_BINARIES="$fixture_dir/8.0.76/cli-proxy-api:$fixture_dir/8.0.77/cli-proxy-api:$fixture_dir/8.1.8/cli-proxy-api" \
             CPA_TEST_PLUGIN="$PWD/codex-token-usage.so" \
             go test -run '^TestCPAProviderIntegration$' -count=1 -v ./...

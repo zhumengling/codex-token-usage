@@ -960,8 +960,11 @@ func (s *store) summaryOnce(ctx context.Context, window string, limit int) (map[
 	if err := applyProviderCosts(ctx, db, since, providers, prices, "other"); err != nil {
 		return nil, err
 	}
+	if err := setProviderFailureStatuses(ctx, db, since, providers); err != nil {
+		return nil, err
+	}
 	providers = mergeConfiguredProviders(providers, readConfiguredProviderNames())
-	providerQuotas, err := queryProviderQuotas(ctx, db, readConfiguredProviderEntries())
+	providerQuotas, err := queryProviderQuotas(ctx, db, readConfiguredProviderEntries(), since)
 	if err != nil {
 		return nil, err
 	}
@@ -1384,6 +1387,7 @@ type quotaTriggerAccountStatus struct {
 }
 
 type providerRow struct {
+	MainFailureStatus     int     `json:"main_failure_status,omitempty"`
 	Provider              string  `json:"provider"`
 	Requests              int64   `json:"requests"`
 	Failed                int64   `json:"failed"`
@@ -3474,6 +3478,35 @@ func normalizeInt64Ptr(value *int64) {
 		return
 	}
 	*value = normalizeUnixSeconds(*value)
+}
+
+func setProviderFailureStatuses(ctx context.Context, db *sql.DB, since int64, providers []providerRow) error {
+	indexes := make(map[string]int)
+	for index, row := range providers {
+		if row.Failed > 0 {
+			indexes[row.Provider] = index
+		}
+	}
+	if len(indexes) == 0 {
+		return nil
+	}
+	rows, err := db.QueryContext(ctx, "SELECT "+cpaProviderSQL()+" AS endpoint,status_code, COUNT(*) AS failures FROM usage_events WHERE requested_at>=? AND failed=1 AND status_code>0 AND "+usageScopeSQL("other")+" GROUP BY endpoint,status_code ORDER BY failures DESC,status_code", since)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		var code, count int
+		if err := rows.Scan(&name, &code, &count); err != nil {
+			return err
+		}
+		if index, ok := indexes[name]; ok {
+			providers[index].MainFailureStatus = code
+			delete(indexes, name)
+		}
+	}
+	return rows.Err()
 }
 
 func queryProviders(ctx context.Context, db *sql.DB, since int64, limit int, scope string) ([]providerRow, error) {

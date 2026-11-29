@@ -672,7 +672,7 @@ func exportHeaders(contentType, name string) map[string][]string {
 func exportRecords(data map[string]any, kind string) ([]map[string]string, []string) {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "providers":
-		return providerExportRows(anySlice[providerRow](data["providers"]), anySlice[providerQuotaRow](data["provider_quotas"])), []string{"provider", "requests", "success_rate", "total_tokens", "cost_usd", "avg_latency_ms", "rate_limited", "last_seen", "primary_used_percent", "primary_observed_at", "primary_reset_at", "secondary_used_percent", "secondary_observed_at", "secondary_reset_at"}
+		return providerExportRows(anySlice[providerRow](data["providers"]), anySlice[providerQuotaRow](data["provider_quotas"])), []string{"provider", "requests", "success_rate", "total_tokens", "cost_usd", "avg_latency_ms", "rate_limited", "last_seen", "primary_used_percent", "primary_observed_at", "primary_reset_at", "secondary_used_percent", "secondary_observed_at", "secondary_reset_at", "last_request_at", "last_observed_at", "primary_status", "secondary_status", "primary_expires_at", "secondary_expires_at"}
 	case "models":
 		rows := append(anySlice[modelRow](data["models"]), anySlice[modelRow](data["provider_models"])...)
 		return modelExportRows(rows), []string{"provider", "model", "alias", "requests", "total_tokens", "cost_usd", "avg_latency_ms", "cache_rate"}
@@ -899,6 +899,8 @@ func providerExportRows(rows []providerRow, quotas []providerQuotaRow) []map[str
 			"last_seen":      r.LastSeen,
 		}
 		if quota, ok := quotaByProvider[r.Provider]; ok {
+			export["last_request_at"], export["last_observed_at"] = unixTime(quota.LastRequestAt), unixTime(quota.LastObservedAt)
+			export["primary_status"], export["secondary_status"] = quota.PrimaryStatus, quota.SecondaryStatus
 			addProviderQuotaExport(export, "primary", quota.Primary)
 			addProviderQuotaExport(export, "secondary", quota.Secondary)
 		}
@@ -914,6 +916,7 @@ func addProviderQuotaExport(row map[string]string, slot string, window *provider
 	row[slot+"_used_percent"] = strconv.FormatFloat(window.UsedPercent, 'f', -1, 64)
 	row[slot+"_observed_at"] = unixTime(window.ObservedAt)
 	row[slot+"_reset_at"] = unixTime(window.ResetAt)
+	row[slot+"_expires_at"] = unixTime(window.expiry())
 }
 
 func modelExportRows(rows []modelRow) []map[string]string {

@@ -28,12 +28,15 @@ func TestCPAProviderIntegration(t *testing.T) {
 	}
 	for _, binary := range binaries {
 		t.Run(filepath.Base(filepath.Dir(binary)), func(t *testing.T) {
-			testCPAProviderHost(t, binary, plugin)
+			testCPAProviderHost(t, binary, plugin, false)
+			if strings.Contains(filepath.ToSlash(binary), "/8.1.8/") {
+				t.Run("stream-billing", func(t *testing.T) { testCPAProviderHost(t, binary, plugin, true) })
+			}
 		})
 	}
 }
 
-func testCPAProviderHost(t *testing.T, binary, plugin string) {
+func testCPAProviderHost(t *testing.T, binary, plugin string, billing bool) {
 	const managementSecret = "fixture-management-secret"
 	const accessSecret = "fixture-access-secret"
 	const withQuotaSecret = "fixture-supplier-quota"
@@ -44,6 +47,11 @@ func testCPAProviderHost(t *testing.T, binary, plugin string) {
 		return httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 			if request.URL.Path != "/responses" || request.Header.Get("Authorization") != "Bearer "+secret {
 				writer.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if billing && quota {
+				writer.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(writer, "data: "+`{"type":"error","error":{"code":"credit_balance_exhausted","type":"insufficient_quota","message":"Your credit balance is too low to access the API."}}`+"\n\n")
 				return
 			}
 			if failure := int(status.Load()); failure != 0 {
@@ -108,6 +116,11 @@ plugins:
       model_price_auto_update_enabled: false
       summary_precompute_enabled: false
 `, port, managementSecret, accessSecret, filepath.Join(parent, "auth"), withQuota.URL, withQuotaSecret, withoutQuota.URL, withoutQuotaSecret, filepath.Join(parent, "plugins"))
+	if billing {
+		config = strings.ReplaceAll(config, "alias: fixture-b", "alias: fixture-a")
+		config = strings.Replace(config, "keys: [{api-key:", "priority: 10\n    keys: [{api-key:", 1)
+		config += "\nupstream: {codex: {stream-bootstrap-buffering: true}}\n"
+	}
 	if err := os.WriteFile(configPath, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -196,6 +209,28 @@ plugins:
 	waitFor("plug-in runtime, custom config and both endpoint rows", func() bool {
 		return loadSummary() && summary.Version == pluginVersion && len(summary.Quotas) == 2
 	})
+	if billing {
+		body, code, err := request(http.MethodPost, "/v1/responses", accessSecret, `{"model":"fixture-a","input":"fixture","stream":true}`)
+		if err != nil || code != 200 || !strings.Contains(string(body), "response.completed") {
+			t.Fatalf("stream failover status=%d err=%v body=%s", code, err, body)
+		}
+		waitFor("failed and successful stream attempts", func() bool { return loadSummary() && summary.Totals.Requests == 2 })
+		for _, row := range summary.Providers {
+			switch row.Provider {
+			case "Codex · Fixture A":
+				if row.Failed != 1 || row.TotalTokens != 0 {
+					t.Fatalf("failed stream attribution: %+v", row)
+				}
+			case "Codex · Fixture B":
+				if row.Failed != 0 || row.TotalTokens != 13 {
+					t.Fatalf("successful stream attribution: %+v", row)
+				}
+			default:
+				t.Fatalf("unexpected provider %+v", row)
+			}
+		}
+		return
+	}
 	if _, code, err := request(http.MethodGet, summaryPath, "", ""); err != nil || code != http.StatusUnauthorized {
 		t.Fatalf("management authorization: status=%d, err=%v", code, err)
 	}
@@ -269,6 +304,12 @@ plugins:
 		}
 		return true
 	})
+	if python := os.Getenv("CPA_BROWSER_TEST_PYTHON"); python != "" {
+		cmd := exec.Command(python, "tests/dashboard_browser.py", base)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("dashboard browser: %v\n%s", err, output)
+		}
+	}
 	var saved map[string]any
 	raw, code, err := requestFrom(observer, http.MethodGet, configEndpoint, managementSecret, "")
 	if err != nil || code != http.StatusOK || json.Unmarshal(raw, &saved) != nil || saved["summary_precompute_enabled"] != false || saved["model_price_auto_update_enabled"] != false {

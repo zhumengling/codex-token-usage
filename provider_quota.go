@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type providerQuotaWindow struct {
@@ -17,9 +18,13 @@ type providerQuotaWindow struct {
 }
 
 type providerQuotaRow struct {
-	Provider  string               `json:"provider"`
-	Primary   *providerQuotaWindow `json:"primary,omitempty"`
-	Secondary *providerQuotaWindow `json:"secondary,omitempty"`
+	LastRequestAt   int64                `json:"last_request_at,omitempty"`
+	LastObservedAt  int64                `json:"last_observed_at,omitempty"`
+	PrimaryStatus   string               `json:"primary_status"`
+	SecondaryStatus string               `json:"secondary_status"`
+	Provider        string               `json:"provider"`
+	Primary         *providerQuotaWindow `json:"primary,omitempty"`
+	Secondary       *providerQuotaWindow `json:"secondary,omitempty"`
 }
 
 const maxProviderQuotaTimestamp = 253402300799
@@ -70,7 +75,20 @@ func providerQuotaHeader(headers map[string][]string, key string) string {
 	return value
 }
 
-func queryProviderQuotas(ctx context.Context, db *sql.DB, entries []providerConfigEntry) ([]providerQuotaRow, error) {
+func quotaStatus(window *providerQuotaWindow, hasRequests bool, now int64) string {
+	if window == nil {
+		if hasRequests {
+			return "unobserved"
+		}
+		return "no_requests"
+	}
+	if window.expiry() <= now {
+		return "expired"
+	}
+	return "valid"
+}
+
+func queryProviderQuotas(ctx context.Context, db *sql.DB, entries []providerConfigEntry, since ...int64) ([]providerQuotaRow, error) {
 	quotas := make([]providerQuotaRow, 0)
 	indexes := map[string]int{}
 	for _, entry := range entries {
@@ -125,5 +143,35 @@ func queryProviderQuotas(ctx context.Context, db *sql.DB, entries []providerConf
 			}
 		}
 	}
-	return quotas, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	lastRows, err := db.QueryContext(ctx, "SELECT "+codexProviderNameSQL(entries)+" AS endpoint, MAX(requested_at) FROM usage_events WHERE "+codexAPIKeyUsageSQL(entries)+" GROUP BY endpoint")
+	if err != nil {
+		return nil, err
+	}
+	defer lastRows.Close()
+	for lastRows.Next() {
+		var endpoint string
+		var last int64
+		if err := lastRows.Scan(&endpoint, &last); err != nil {
+			return nil, err
+		}
+		if index, ok := indexes[endpoint]; ok {
+			quotas[index].LastRequestAt = last
+		}
+	}
+	now := time.Now().Unix()
+	for index := range quotas {
+		row := &quotas[index]
+		hasRequests := row.LastRequestAt > 0 && (len(since) == 0 || row.LastRequestAt >= since[0])
+		row.PrimaryStatus = quotaStatus(row.Primary, hasRequests, now)
+		row.SecondaryStatus = quotaStatus(row.Secondary, hasRequests, now)
+		for _, window := range []*providerQuotaWindow{row.Primary, row.Secondary} {
+			if window != nil && window.ObservedAt > row.LastObservedAt {
+				row.LastObservedAt = window.ObservedAt
+			}
+		}
+	}
+	return quotas, lastRows.Err()
 }

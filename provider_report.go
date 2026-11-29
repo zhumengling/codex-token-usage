@@ -50,6 +50,28 @@ func parseProviderBudgets(raw []byte) providerBudgetConfig {
 			return providerBudgetConfig{Invalid: true}
 		}
 	}
+	var fields map[string]yaml.Node
+	if err := yaml.Unmarshal(raw, &fields); err != nil {
+		return providerBudgetConfig{Invalid: true}
+	}
+	if config.Budgets == nil {
+		config.Budgets = make(map[string]float64)
+	}
+	for key, node := range fields {
+		name, ok := strings.CutPrefix(key, "provider_budget_usd.")
+		if !ok {
+			continue
+		}
+		var amount float64
+		if name == "" || node.Decode(&amount) != nil || (amount != 0 && !validProviderBudget(amount)) {
+			return providerBudgetConfig{Invalid: true}
+		}
+		if amount == 0 {
+			delete(config.Budgets, name)
+		} else {
+			config.Budgets[name] = amount
+		}
+	}
 	return config
 }
 
@@ -81,18 +103,21 @@ type providerReportBudget struct {
 }
 
 type providerReport struct {
-	Provider   string                `json:"provider"`
-	Window     string                `json:"window"`
-	Totals     providerReportTotals  `json:"totals"`
-	Statuses   map[string]int64      `json:"statuses"`
-	Trend      []providerReportPoint `json:"trend"`
-	Models     []modelRow            `json:"models"`
-	Recent     []recentRow           `json:"recent"`
-	ModelPage  int                   `json:"model_page"`
-	RecentPage int                   `json:"recent_page"`
-	MoreModels bool                  `json:"more_models"`
-	MoreRecent bool                  `json:"more_recent"`
-	Budget     providerReportBudget  `json:"budget"`
+	TrendStart     string                `json:"trend_start,omitempty"`
+	TrendEnd       string                `json:"trend_end,omitempty"`
+	TrendTruncated bool                  `json:"trend_truncated"`
+	Provider       string                `json:"provider"`
+	Window         string                `json:"window"`
+	Totals         providerReportTotals  `json:"totals"`
+	Statuses       map[string]int64      `json:"statuses"`
+	Trend          []providerReportPoint `json:"trend"`
+	Models         []modelRow            `json:"models"`
+	Recent         []recentRow           `json:"recent"`
+	ModelPage      int                   `json:"model_page"`
+	RecentPage     int                   `json:"recent_page"`
+	MoreModels     bool                  `json:"more_models"`
+	MoreRecent     bool                  `json:"more_recent"`
+	Budget         providerReportBudget  `json:"budget"`
 }
 
 const providerReportModelPageSize = 20
@@ -116,7 +141,7 @@ func handleProviderReport(req managementRequest) managementResponse {
 		}
 		report, reportErr := queryProviderReport(ctx, db, name, firstQuery(req.Query, "window", "24h"),
 			parseInt(firstQuery(req.Query, "model_page", "1"), 1, 1, 1000),
-			parseInt(firstQuery(req.Query, "recent_page", "1"), 1, 1, 1000), time.Now(), readConfiguredProviderEntries(), defaultModelPrices(), *budget)
+			parseInt(firstQuery(req.Query, "recent_page", "1"), 1, 1, 1000), time.Now(), readConfiguredProviderEntries(), defaultModelPrices(), *budget, firstQuery(req.Query, "recent_status", "all"))
 		if reportErr == nil {
 			response := jsonResponse(http.StatusOK, report)
 			response.Headers["cache-control"] = []string{"no-store"}
@@ -126,7 +151,7 @@ func handleProviderReport(req managementRequest) managementResponse {
 	return jsonResponse(http.StatusServiceUnavailable, map[string]string{"error": "provider_report_unavailable"})
 }
 
-func queryProviderReport(ctx context.Context, db *sql.DB, name, window string, modelPage, recentPage int, now time.Time, entries []providerConfigEntry, prices map[string]modelPrice, budget providerBudgetConfig) (providerReport, error) {
+func queryProviderReport(ctx context.Context, db *sql.DB, name, window string, modelPage, recentPage int, now time.Time, entries []providerConfigEntry, prices map[string]modelPrice, budget providerBudgetConfig, recentStatus ...string) (providerReport, error) {
 	since, window := windowStartAt(window, now)
 	expr := cpaProviderSQLWithEntries(entries)
 	where := "requested_at >= ? AND requested_at < ? AND " + usageScopeSQLWithEntries("other", entries) + " AND " + expr + " = ?"
@@ -143,6 +168,9 @@ func queryProviderReport(ctx context.Context, db *sql.DB, name, window string, m
 		return out, err
 	}
 	out.Trend = points
+	if len(points) > 0 {
+		out.TrendStart, out.TrendEnd = points[0].Bucket, points[len(points)-1].Bucket
+	}
 	models, err := queryModelPage(ctx, db, expr, where, args, providerReportModelPageSize+1, (modelPage-1)*providerReportModelPageSize)
 	if err != nil {
 		return out, err
@@ -157,7 +185,11 @@ func queryProviderReport(ctx context.Context, db *sql.DB, name, window string, m
 		row.CostAvailable = costAvailable(row.TotalTokens, row.UnpricedTokens)
 	}
 	out.Models = append(out.Models, models...)
-	recent, err := queryRecentPage(ctx, db, expr, where, args, providerReportRecentPageSize+1, (recentPage-1)*providerReportRecentPageSize, prices)
+	recentWhere := where
+	if len(recentStatus) > 0 && recentStatus[0] == "failed" {
+		recentWhere += " AND (failed=1 OR (status_code<>0 AND status_code NOT BETWEEN 200 AND 299))"
+	}
+	recent, err := queryRecentPage(ctx, db, expr, recentWhere, args, providerReportRecentPageSize+1, (recentPage-1)*providerReportRecentPageSize, prices)
 	if err != nil {
 		return out, err
 	}
@@ -215,6 +247,7 @@ FROM usage_events WHERE `+where+` GROUP BY bucket, model, alias, provider, servi
 		}
 	}
 	if len(points) > 240 {
+		out.TrendTruncated = true
 		points = points[len(points)-240:]
 	}
 	return points, modelCosts, rows.Err()

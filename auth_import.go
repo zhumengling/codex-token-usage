@@ -15,11 +15,13 @@ import (
 const maxAuthImportTextBytes = 8 << 20
 
 type authImportRequest struct {
-	Text      string `json:"text"`
-	Overwrite bool   `json:"overwrite"`
+	Text        string `json:"text"`
+	Overwrite   bool   `json:"overwrite"`
+	OnlyIndexes []int  `json:"only_indexes,omitempty"`
 }
 
 type authImportItem struct {
+	Outcome         string         `json:"outcome,omitempty"`
 	Index           int            `json:"index"`
 	SourceFormat    string         `json:"source_format"`
 	FileName        string         `json:"file_name"`
@@ -58,7 +60,7 @@ func handleAuthImportCommit(raw []byte) managementResponse {
 	if response != nil {
 		return *response
 	}
-	result, err := commitAuthImport(request.Text, request.Overwrite)
+	result, err := commitSelectedAuthImport(request.Text, request.Overwrite, request.OnlyIndexes)
 	if err != nil {
 		return jsonResponse(httpStatusForAuthImportError(err), map[string]any{"error": "auth_import_failed", "message": err.Error()})
 	}
@@ -111,32 +113,54 @@ func previewAuthImport(text string) (authImportResult, error) {
 }
 
 func commitAuthImport(text string, overwrite bool) (authImportResult, error) {
+	return commitSelectedAuthImport(text, overwrite, nil)
+}
+
+func commitSelectedAuthImport(text string, overwrite bool, indexes []int) (authImportResult, error) {
 	items, parseErrors := parseAuthImportText(text)
 	existing, err := existingHostAuthFileNames()
 	if err != nil {
 		return authImportResult{}, err
+	}
+	if indexes != nil {
+		selected := make(map[int]bool, len(indexes))
+		for _, index := range indexes {
+			selected[index] = true
+		}
+		filtered := make([]authImportItem, 0, len(items))
+		for _, item := range items {
+			if selected[item.Index] {
+				filtered = append(filtered, item)
+			}
+		}
+		items = filtered
+		parseErrors = nil
 	}
 	result := authImportResult{Detected: len(items), Items: items, Errors: append([]string(nil), parseErrors...), Skipped: len(parseErrors)}
 	for i := range result.Items {
 		item := &result.Items[i]
 		_, item.Existing = existing[strings.ToLower(item.FileName)]
 		if item.Existing && !overwrite {
+			item.Outcome = "skipped"
 			item.Warnings = appendUniqueString(item.Warnings, "文件已存在，已跳过")
 			result.Skipped++
 			continue
 		}
 		rawJSON, err := json.Marshal(item.AuthJSON)
 		if err != nil {
+			item.Outcome = "failed"
 			result.Failed++
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: encode failed", item.FileName))
 			continue
 		}
 		_, err = hostAuthCaller("host.auth.save", map[string]any{"name": item.FileName, "json": json.RawMessage(rawJSON)})
 		if err != nil {
+			item.Outcome = "failed"
 			result.Failed++
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", item.FileName, sanitizeTriggerError(err)))
 			continue
 		}
+		item.Outcome = "imported"
 		result.Imported++
 		existing[strings.ToLower(item.FileName)] = struct{}{}
 	}
