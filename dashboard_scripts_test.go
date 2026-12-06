@@ -55,6 +55,47 @@ func TestPoolColumnToggleLabelSurvivesLocaleRefresh(t *testing.T) {
 	}
 }
 
+func TestClaudePoolOpensTheAccountPoolPage(t *testing.T) {
+	for _, marker := range []struct{ code, why string }{
+		{`name==='anthropic'?'claude'`, "the Claude card and nav entry must open the Claude pool, not the file list"},
+		{`const content=page==='xai'||page==='claude'?'codex'`, "the Claude pool must reuse the account-pool page"},
+		{`['codex','xai','claude'].filter(k=>poolAccounts(lastData,k).length)`, "history must link to the Claude pool, since its usage leaves the provider totals"},
+		{`find(p=>poolTarget(p.name)===data.provider)`, "the Claude pool must show the anthropic inventory"},
+		{`trend_coverage?.[data.provider]`, "the Claude trend must use its own coverage"},
+		{`if(isClaudePool())loadClaudeQuota(key,forceRefresh);`, "only the Claude pool may fetch the quota estimate"},
+	} {
+		if !strings.Contains(dashboardScripts, marker.code) {
+			t.Fatalf("%s: missing %q", marker.why, marker.code)
+		}
+	}
+}
+
+func TestClaudeWindowShowsAPlanChange(t *testing.T) {
+	for _, marker := range []string{
+		"claudeCacheLine(w)+claudeChangeLine(w)",
+		"c.previous_cache_price_ratio!=null",
+		"'额度消耗速度变为此前的 ':'Quota now burns at '",
+		"'回归已去掉变化前的 ':'The fit leaves out the earlier '",
+	} {
+		if !strings.Contains(dashboardScripts, marker) {
+			t.Fatalf("dashboard script missing Claude plan change marker %q", marker)
+		}
+	}
+}
+
+func TestClaudeWindowShowsUsageOutsideCPA(t *testing.T) {
+	for _, marker := range []string{
+		"claudeOtherLine(w)+claudeCacheLine(w)",
+		"api.other_usd>=api.limit_usd/100",
+		"w.screened_steps>0",
+		"'其他来源 约 ':'Outside CPA ~'",
+	} {
+		if !strings.Contains(dashboardScripts, marker) {
+			t.Fatalf("dashboard script missing Claude outside-usage marker %q", marker)
+		}
+	}
+}
+
 func TestXAITierDisplayUsesMetadataFields(t *testing.T) {
 	for _, marker := range []string{"r.xai_tier", "tier-free", "tier-super", "tier-heavy", "套餐分布"} {
 		if !strings.Contains(dashboardScripts+dashboardStyles, marker) {

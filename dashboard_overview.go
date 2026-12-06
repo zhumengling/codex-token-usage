@@ -4,9 +4,9 @@ const dashboardOverview = `
 let homeData=null, fileData=null, fileFilter='', homeFocus='', homeScroll=0, homeWindow='24h';
 let historicalDetail=false, scrollToFailures=false;
 const fileStates={available:'可用',expired:'已过期',disabled:'已停用',unavailable:'不可用',waiting:'等待加载',unknown:'状态未知'};
-function poolLabel(name){return ({codex:'Codex',xai:'xAI',gemini:'Gemini',anthropic:'Claude',antigravity:'Antigravity',kimi:'Kimi','kimi-ai':'Kimi.ai',vertex:'Vertex',meta:'Muse (Meta)','gemini-interactions':'Interactions API'})[name]||name}
+function poolLabel(name){return ({codex:'Codex',xai:'xAI',gemini:'Gemini',anthropic:'Claude',claude:'Claude',antigravity:'Antigravity',kimi:'Kimi','kimi-ai':'Kimi.ai',vertex:'Vertex',meta:'Muse (Meta)','gemini-interactions':'Interactions API'})[name]||name}
 function filePage(name){return 'files-'+providerID(name).slice(9)}
-function poolTarget(name){return name==='codex'||name==='xai'?name:filePage(name)}
+function poolTarget(name){return name==='codex'||name==='xai'?name:name==='anthropic'?'claude':filePage(name)}
 function homeEndpoint(){return (homeData?.endpoints||[]).find(p=>providerID(p.name)===activePage)}
 function homePool(){return (homeData?.pools||[]).find(p=>filePage(p.name)===activePage)}
 function endpointName(){return historicalDetail?(lastData?.providers||[]).find(p=>providerID(p.provider)===activePage)?.provider:homeEndpoint()?.name}
