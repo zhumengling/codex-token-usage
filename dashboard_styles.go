@@ -215,6 +215,8 @@ td,.account-table td{padding:8px 10px}
 #home-pools .module-family{width:min(100%,325px)}#home-pools .module-foot:empty{display:none}
 .model-name{display:grid;gap:2px}.model-name small{color:var(--muted);font-size:11px}
 .rate-link{height:auto;padding:4px 6px;border:0;background:transparent;color:var(--blue);font-size:12px;text-align:left;font-variant-numeric:tabular-nums;text-decoration:underline;text-decoration-color:color-mix(in srgb,currentColor 35%,transparent);text-underline-offset:4px}
+.pending-details summary{padding:12px 16px;cursor:pointer;font-weight:600}.pending-details ul{padding-inline-start:1.2em}.pending-details li{margin-block:.5em;overflow-wrap:anywhere}
+#rate-panel [hidden]{display:none!important}#rate-panel .rate-amounts small{display:block;font-size:12px;color:var(--muted)}
 #rate-panel{position:fixed;inset:0 0 0 auto;margin:0;width:min(450px,100%);height:100dvh;max-width:100%;max-height:100dvh;color:var(--text);background:var(--surface);border:0;border-left:1px solid var(--line);padding:clamp(18px,3vw,32px);box-shadow:-10px 0 50px #101d1917;overflow:auto}
 #rate-panel::backdrop{background:#141c1955}#rate-panel header{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding-bottom:18px;border-bottom:1px solid var(--line)}
 #rate-panel h2{margin:5px 0 0;overflow-wrap:anywhere;font-size:24px;line-height:1.2;letter-spacing:-.035em}#rate-panel header small,#rate-panel dt,#rate-panel time{color:var(--muted)}

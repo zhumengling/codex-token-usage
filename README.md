@@ -2,7 +2,7 @@
 
 CPA Token Usage is a CLIProxyAPI plugin for Codex account operation dashboards and AI provider usage analytics.
 
-Current version: `0.1.55`
+Current version: `0.1.58`
 
 The dashboard remembers a verified management key in this browser by default. Uncheck the option on shared devices or use “忘记此设备” to clear it. Same-origin scripts can read browser storage.
 
@@ -17,12 +17,19 @@ The home page lists account pools discovered from authentication files and AI en
 升级前的用量使用升级时保存的目录估算。升级后的请求按实际模型、接入来源、服务档位及请求发生时间记录费用。目录默认每六小时更新，缺价可触发一次后台提前查询，两次下载至少间隔十五分钟。目录条目可使用 ISO 日期或 RFC 3339 时间字段 `effective_from` 指定回填起点。缺少该字段的新增报价从目录观测时间生效。显式零价、缺少报价和缺少计量数据分别展示。每张图像单价需要宿主提供张数。2026 年 DeepSeek 官方直连的 Flash 费率已覆盖中国节假日。其他年份若缺少节假日日历，工作日峰时请求会等待费率确认。
 
 
+### 用量诊断与回填
+
+供应商详情按模型列出未计价请求、Token 和原因。合同可选 Token 单价，或对一个指定的上游指标按原单位定价（例如 `plugin:credits`）。计量合同以该指标作为整笔费用依据。保存前的预览按 UTC 生效日期、现有费率版本及保留的计量计算可恢复笔数。CPA 渠道目录可辅助选择等价模型。计价需要价格目录或接入点合同。
+
+明细和日志导出保留宿主提供的模型、档位和原生计量。失败无状态码、客户端取消、旧版来源不明的 599 可分别筛选。流式请求在首 Token 后失败时保留已上报的用量。执行 ID 在用量保留期内去重；旧宿主无执行 ID 时继续逐条记录。
+
 ## Features
 
 - Codex account pool dashboard with pagination, saved sorting, quota bars, 7d/month quota estimates, cost estimates, and light/dark compatible UI.
 - AI provider pages grouped by CPA endpoint name, separated from Codex OAuth account-pool pricing and quota calculations.
 - CPA v8 grouped `api-keys.codex` and legacy `codex-api-key` support. Codex API-key traffic is attributed per configured credential; unattributed traffic remains in provider totals, not the OAuth pool.
 - Codex provider pages and exports show the last explicitly reported primary and secondary quota percentages, observation times and reset times. The summary API also returns `expires_at` (Unix seconds): the upstream reset time when available, otherwise observation time plus 24 hours. An expired observation remains visible as historical data. Missing quota is not zero; this feature sends no quota probes.
+- Codex recent requests show a local pseudonym for the host-reported session and flag sessions observed on multiple credentials among the displayed rows. These observations do not identify upstream wire headers or the cause of a restriction. The plugin picker uses host canonical session identity and caller scope when supplied.
 - Per-provider operations pages show status counts (including 401, 402, 403, 429 and 5xx), usage and estimated cost trends, paginated models and requests, and a shared monthly USD budget.
 - Codex 429 auto-ban support with `reset_at` based recovery.
 - 401 invalid-auth protection until the auth JSON file is replaced or removed.
@@ -134,7 +141,7 @@ account_protection_token_window_seconds: 300
 account_protection_reservation_ttl_seconds: 900
 ```
 
-Quota trigger defaults to off and is not recommended for large account pools. `probe` mode sends a real minimal Codex model request, so it can consume a small amount of tokens and may affect quota. Probe results are account-health inputs: 401 and 402 update invalid-auth state, 403 follows the same repeated-failure threshold as normal traffic, 429 creates an auto-ban, and a successful probe clears recovered state. Accounts already restricted by 401, 402, 403, or 429 remain eligible for health rechecks after the configured cooldown, including when an older quota snapshot is still full. The legacy Chinese key `开启定时额度触发` and the legacy `quota` mode remain accepted for compatibility.
+Quota trigger defaults to off and is not recommended for large account pools. `probe` mode sends a real minimal Codex model request, so it can consume a small amount of tokens and may affect quota. Probe results are account-health inputs: 401 and 402 update invalid-auth state, 403 follows the same repeated-failure threshold as normal traffic, 429 creates an auto-ban, and a successful probe clears recovered state. Periodic probes skip active restrictions. A 429 becomes eligible again after its deadline or recovery. An older quota snapshot cannot clear a newer restriction. The legacy Chinese key `开启定时额度触发` and the legacy `quota` mode remain accepted for compatibility.
 
 ## Provider Operations and Budgets
 
@@ -223,11 +230,11 @@ go test ./...
 Release assets are named in the CLIProxyAPI plugin store format:
 
 ```text
-codex-token-usage_0.1.55_linux_amd64.zip
-codex-token-usage_0.1.55_linux_arm64.zip
-codex-token-usage_0.1.55_windows_amd64.zip
-codex-token-usage_0.1.55_darwin_amd64.zip
-codex-token-usage_0.1.55_darwin_arm64.zip
+codex-token-usage_0.1.58_linux_amd64.zip
+codex-token-usage_0.1.58_linux_arm64.zip
+codex-token-usage_0.1.58_windows_amd64.zip
+codex-token-usage_0.1.58_darwin_amd64.zip
+codex-token-usage_0.1.58_darwin_arm64.zip
 checksums.txt
 ```
 

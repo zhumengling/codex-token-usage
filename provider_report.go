@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"math"
 	"net/http"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -106,7 +107,16 @@ type providerReportBudget struct {
 	Status          string  `json:"status"`
 }
 
+type pendingGroup struct {
+	Model    string `json:"model"`
+	Reason   string `json:"reason"`
+	Requests int64  `json:"requests"`
+	Tokens   int64  `json:"tokens"`
+}
 type providerReport struct {
+	Pending        []pendingGroup        `json:"pending"`
+	Catalog        string                `json:"catalog"`
+	LastPriceCheck string                `json:"last_price_check,omitempty"`
 	Metrics        *providerRow          `json:"metrics,omitempty"`
 	Members        []string              `json:"members,omitempty"`
 	TrendStart     string                `json:"trend_start,omitempty"`
@@ -157,7 +167,7 @@ func handleProviderReport(req managementRequest) managementResponse {
 		}
 		report, reportErr := queryProviderReport(ctx, db, name, firstQuery(req.Query, "window", "24h"),
 			parseInt(firstQuery(req.Query, "model_page", "1"), 1, 1, 1000),
-			parseInt(firstQuery(req.Query, "recent_page", "1"), 1, 1, 1000), time.Now(), entries, prices, *budget, reportFilter{module: module, failures: firstQuery(req.Query, "recent_status", "all") == "failed"})
+			parseInt(firstQuery(req.Query, "recent_page", "1"), 1, 1, 1000), time.Now(), entries, prices, *budget, reportFilter{module: module, category: firstQuery(req.Query, "recent_status", "all"), failures: firstQuery(req.Query, "recent_status", "all") == "failed"})
 		if reportErr == nil {
 			if module {
 				seen := map[string]bool{}
@@ -176,7 +186,10 @@ func handleProviderReport(req managementRequest) managementResponse {
 	return jsonResponse(http.StatusServiceUnavailable, map[string]string{"error": "provider_report_unavailable"})
 }
 
-type reportFilter struct{ module, failures bool }
+type reportFilter struct {
+	module, failures bool
+	category         string
+}
 
 func queryProviderReport(ctx context.Context, db *sql.DB, name, window string, modelPage, recentPage int, now time.Time, entries []providerConfigEntry, prices map[string]modelPrice, budget providerBudgetConfig, options ...reportFilter) (providerReport, error) {
 	since, window := windowStartAt(window, now)
@@ -194,6 +207,12 @@ func queryProviderReport(ctx context.Context, db *sql.DB, name, window string, m
 	if window == "24h" || window == "today" {
 		format += " %H:00"
 	}
+	state := globalModelPriceUpdater.status()
+	out.Catalog = "LiteLLM"
+	if state.URL != "" && state.URL != defaultModelPriceURL {
+		out.Catalog = "custom"
+	}
+	out.LastPriceCheck = firstNonEmptyString(state.LastCheckedAt, state.LastUpdatedAt)
 	points, modelCosts, err := providerReportAggregates(ctx, db, &out, where, args, format, prices)
 	if err != nil {
 		return out, err
@@ -237,6 +256,9 @@ func queryProviderReport(ctx context.Context, db *sql.DB, name, window string, m
 	if len(options) > 0 && options[0].failures {
 		recentWhere += " AND (failed=1 OR (status_code<>0 AND status_code NOT BETWEEN 200 AND 299))"
 	}
+	if len(options) > 0 {
+		recentWhere += recentFailureFilter(options[0].category)
+	}
 	recent, err := queryRecentPage(ctx, db, expr, recentWhere, args, providerReportRecentPageSize+1, (recentPage-1)*providerReportRecentPageSize, prices)
 	if err != nil {
 		return out, err
@@ -254,31 +276,55 @@ COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), COAL
 
 func providerReportAggregates(ctx context.Context, db *sql.DB, out *providerReport, where string, args []any, format string, prices map[string]modelPrice) ([]providerReportPoint, map[[2]string]costSummary, error) {
 	rows, err := db.QueryContext(ctx, `SELECT strftime(?, requested_at, 'unixepoch', 'localtime') AS bucket,
-model, alias, provider, service_tier, status_code, failed, SUM(request_count), `+providerCostColumns+`
-FROM billing_reporting WHERE `+where+` GROUP BY bucket, model, alias, provider, service_tier, status_code, failed,bill_status ORDER BY bucket`, append([]any{format}, args...)...)
+model, alias, provider, service_tier, status_code, failed, coalesce(c.category,''),bill_rate>0, SUM(request_count), `+providerCostColumns+`
+FROM billing_reporting LEFT JOIN usage_context c ON c.event_id=id WHERE `+where+` GROUP BY bucket, model, alias, provider, service_tier, status_code, failed,c.category,bill_rate>0,bill_status ORDER BY bucket`, append([]any{format}, args...)...)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer rows.Close()
 	points := make([]providerReportPoint, 0)
+	groups := map[[2]string]pendingGroup{}
 	modelCosts := make(map[[2]string]costSummary)
 	for rows.Next() {
 		var bucket string
 		var event costTokenRow
 		var status int
-		var failed bool
+		var failed, hasRate bool
+		var category string
 		var requests int64
-		if err := rows.Scan(&bucket, &event.Model, &event.Alias, &event.Provider, &event.ServiceTier, &status, &failed, &requests,
+		if err := rows.Scan(&bucket, &event.Model, &event.Alias, &event.Provider, &event.ServiceTier, &status, &failed, &category, &hasRate, &requests,
 			&event.InputTokens, &event.OutputTokens, &event.CachedTokens, &event.CacheReadTokens, &event.CacheCreationTokens, &event.TotalTokens, &event.Status, &event.RecordedCost, &event.Count); err != nil {
 			return nil, nil, err
 		}
 		if len(points) == 0 || points[len(points)-1].Bucket != bucket {
 			points = append(points, providerReportPoint{Bucket: bucket})
 		}
-		category := providerStatusCategory(status, failed)
+		if category == "" {
+			category = providerStatusCategory(status, failed)
+		}
 		out.Statuses[category] += requests
 		var cost costSummary
 		addCost(&cost, event, prices)
+		if cost.PendingRequests > 0 {
+			reason := "no_quote"
+			switch {
+			case event.Status == "missing_usage" && failed:
+				reason = "failed_missing_usage"
+			case event.Status == "missing_usage":
+				reason = "missing_usage"
+			case event.Status == "legacy" || event.Status == "legacy_pending":
+				reason = "legacy_pending"
+			case hasRate:
+				reason = "incomplete_rate"
+			}
+			k := [2]string{event.Model, reason}
+			g := groups[k]
+			g.Model = event.Model
+			g.Reason = reason
+			g.Requests += cost.PendingRequests
+			g.Tokens += cost.UnpricedTokens
+			groups[k] = g
+		}
 		key := [2]string{event.Model, event.Alias}
 		modelCost := modelCosts[key]
 		modelCost.PendingRequests += cost.PendingRequests
@@ -298,6 +344,19 @@ FROM billing_reporting WHERE `+where+` GROUP BY bucket, model, alias, provider, 
 			totals.UnpricedTokens += cost.UnpricedTokens
 		}
 	}
+	for _, g := range groups {
+		out.Pending = append(out.Pending, g)
+	}
+	sort.Slice(out.Pending, func(i, j int) bool {
+		a, b := out.Pending[i], out.Pending[j]
+		if a.Requests != b.Requests {
+			return a.Requests > b.Requests
+		}
+		if a.Model != b.Model {
+			return a.Model < b.Model
+		}
+		return a.Reason < b.Reason
+	})
 	if len(points) > 240 {
 		out.TrendTruncated = true
 		points = points[len(points)-240:]
@@ -306,6 +365,18 @@ FROM billing_reporting WHERE `+where+` GROUP BY bucket, model, alias, provider, 
 }
 
 func providerStatusCategory(status int, failed bool) string {
+	if status == 599 {
+		return "legacy_599"
+	}
+	return usageCategory(status, failed)
+}
+func usageCategory(status int, failed bool) string {
+	if failed && status == 0 {
+		return "unknown"
+	}
+	if status == 499 {
+		return "cancelled"
+	}
 	switch status {
 	case 401:
 		return "401"

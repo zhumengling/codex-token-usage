@@ -1500,30 +1500,32 @@ type trendPoint struct {
 }
 
 type recentRow struct {
-	BillingStatus       string  `json:"billing_status"`
-	Time                string  `json:"time"`
-	Provider            string  `json:"provider"`
-	AuthIndex           string  `json:"auth_index"`
-	Source              string  `json:"source"`
-	Model               string  `json:"model"`
-	Alias               string  `json:"alias"`
-	ReasoningEffort     string  `json:"reasoning_effort"`
-	ServiceTier         string  `json:"service_tier"`
-	LatencyMs           int64   `json:"latency_ms"`
-	TTFTMs              int64   `json:"ttft_ms"`
-	StatusCode          int     `json:"status_code"`
-	Failed              bool    `json:"failed"`
-	TotalTokens         int64   `json:"total_tokens"`
-	InputTokens         int64   `json:"input_tokens"`
-	OutputTokens        int64   `json:"output_tokens"`
-	ReasoningTokens     int64   `json:"reasoning_tokens"`
-	CachedTokens        int64   `json:"cached_tokens"`
-	CacheReadTokens     int64   `json:"cache_read_tokens"`
-	CacheCreationTokens int64   `json:"cache_creation_tokens"`
-	CostUSD             float64 `json:"cost_usd"`
-	CostAvailable       bool    `json:"cost_available"`
-	UnpricedTokens      int64   `json:"unpriced_tokens,omitempty"`
-	PriceDetail         string  `json:"price_detail,omitempty"`
+	Execution           *executionDetail `json:"execution,omitempty"`
+	FailureCategory     string           `json:"failure_category,omitempty"`
+	BillingStatus       string           `json:"billing_status"`
+	Time                string           `json:"time"`
+	Provider            string           `json:"provider"`
+	AuthIndex           string           `json:"auth_index"`
+	Source              string           `json:"source"`
+	Model               string           `json:"model"`
+	Alias               string           `json:"alias"`
+	ReasoningEffort     string           `json:"reasoning_effort"`
+	ServiceTier         string           `json:"service_tier"`
+	LatencyMs           int64            `json:"latency_ms"`
+	TTFTMs              int64            `json:"ttft_ms"`
+	StatusCode          int              `json:"status_code"`
+	Failed              bool             `json:"failed"`
+	TotalTokens         int64            `json:"total_tokens"`
+	InputTokens         int64            `json:"input_tokens"`
+	OutputTokens        int64            `json:"output_tokens"`
+	ReasoningTokens     int64            `json:"reasoning_tokens"`
+	CachedTokens        int64            `json:"cached_tokens"`
+	CacheReadTokens     int64            `json:"cache_read_tokens"`
+	CacheCreationTokens int64            `json:"cache_creation_tokens"`
+	CostUSD             float64          `json:"cost_usd"`
+	CostAvailable       bool             `json:"cost_available"`
+	UnpricedTokens      int64            `json:"unpriced_tokens,omitempty"`
+	PriceDetail         string           `json:"price_detail,omitempty"`
 }
 
 type autobanRow struct {

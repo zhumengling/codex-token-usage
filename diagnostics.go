@@ -753,8 +753,8 @@ func exportLogRecords(ctx context.Context, db *sql.DB, filters logExportFilter, 
 			code, _ := strconv.Atoi(status)
 			where = append(where, `status_code=?`)
 			args = append(args, code)
-		case "5xx":
-			where = append(where, `status_code >= 500`)
+		case "5xx", "unknown", "legacy_599", "after_first_token", "cancelled":
+			where = append(where, strings.TrimPrefix(recentFailureFilter(status), " AND "))
 		}
 	}
 	query := `
@@ -763,8 +763,8 @@ CASE WHEN ` + usageScopeSQL("codex") + ` THEN 'codex' WHEN ` + usageScopeSQL("xa
 ` + providerExpr + ` AS provider_key, provider,
 api_key, ` + publicUsageIdentitySQL("auth_id") + `, ` + publicUsageIdentitySQL("auth_index") + `, ` + publicUsageIdentitySQL("source") + `, model, alias, reasoning_effort, service_tier,
 latency_ms, ttft_ms, status_code, failed, input_tokens, output_tokens, reasoning_tokens,
-cached_tokens, cache_read_tokens, cache_creation_tokens, total_tokens,coalesce(b.status,'legacy'),coalesce(b.cost,0)
-FROM usage_events LEFT JOIN (SELECT event_id,status,cost FROM usage_bill) b ON b.event_id=id
+cached_tokens, cache_read_tokens, cache_creation_tokens, total_tokens,coalesce(b.status,'legacy'),coalesce(b.cost,0),coalesce(c.detail,''),coalesce(c.category,'')
+FROM usage_events LEFT JOIN (SELECT event_id,status,cost FROM usage_bill) b ON b.event_id=id LEFT JOIN usage_context c ON c.event_id=id
 WHERE ` + strings.Join(where, " AND ") + `
 ORDER BY requested_at DESC, id DESC
 LIMIT ?`
@@ -778,11 +778,11 @@ LIMIT ?`
 		"time", "scope", "provider", "account", "api_key", "auth_id", "auth_index", "source",
 		"model", "alias", "status_code", "failed", "input_tokens", "output_tokens", "cached_tokens",
 		"cache_read_tokens", "cache_creation_tokens", "reasoning_tokens", "total_tokens", "cost_usd",
-		"latency_ms", "ttft_ms", "output_tokens_per_second", "error_summary", "billing_status",
+		"latency_ms", "ttft_ms", "output_tokens_per_second", "error_summary", "billing_status", "failure_category", "routed_model", "response_model", "requested_tier", "outbound_tier", "response_tier", "after_first_token", "measurements",
 	}
 	out := []map[string]string{}
 	for rows.Next() {
-		var billStatus string
+		var billStatus, contextJSON, category string
 		var billCost float64
 		var ts int64
 		var scope, provider, rawProvider, apiKey, authID, authIndex, source, model, alias, reasoning, serviceTier string
@@ -790,7 +790,7 @@ LIMIT ?`
 		var status, failedInt int
 		if err := rows.Scan(
 			&ts, &scope, &provider, &rawProvider, &apiKey, &authID, &authIndex, &source, &model, &alias, &reasoning, &serviceTier,
-			&latency, &ttft, &status, &failedInt, &input, &output, &reasoningTokens, &cached, &cacheRead, &cacheCreation, &total, &billStatus, &billCost,
+			&latency, &ttft, &status, &failedInt, &input, &output, &reasoningTokens, &cached, &cacheRead, &cacheCreation, &total, &billStatus, &billCost, &contextJSON, &category,
 		); err != nil {
 			return nil, nil, err
 		}
@@ -826,12 +826,34 @@ LIMIT ?`
 		}
 		failed := failedInt != 0
 		errorSummary := ""
-		if failed || status >= 400 {
-			if status == 0 {
-				status = 599
-			}
-			errorSummary = "http " + strconv.Itoa(status)
+		if category == "" {
+			category = providerStatusCategory(status, failed)
 		}
+		if failed || status >= 400 {
+			errorSummary = category
+			if status > 0 {
+				errorSummary += " " + strconv.Itoa(status)
+			}
+		}
+		var info executionDetail
+		if contextJSON != "" {
+			if err = json.Unmarshal([]byte(contextJSON), &info); err != nil {
+				return nil, nil, err
+			}
+		}
+		afterFirst := ""
+		if contextJSON != "" {
+			afterFirst = strconv.FormatBool(info.AfterFirstToken)
+		}
+		metrics := ""
+		if len(info.Measurements) > 0 {
+			raw, err := json.Marshal(info.Measurements)
+			if err != nil {
+				return nil, nil, err
+			}
+			metrics = string(raw)
+		}
+
 		account := firstNonEmptyString(maskExportCredential(apiKey), safeExportLabel(firstNonEmptyString(authIndex, authID, source)))
 		if maskedAccountFilter && account != accountFilter {
 			continue
@@ -856,7 +878,8 @@ LIMIT ?`
 			"cache_creation_tokens": strconv.FormatInt(cacheCreation, 10),
 			"reasoning_tokens":      strconv.FormatInt(reasoningTokens, 10),
 			"total_tokens":          strconv.FormatInt(total, 10),
-			"billing_status":        billStatus, "cost_usd": cost,
+			"failure_category":      category, "routed_model": info.RoutedModel, "response_model": info.ResponseModel, "requested_tier": info.RequestedTier, "outbound_tier": info.OutboundTier, "response_tier": info.ResponseTier, "after_first_token": afterFirst, "measurements": metrics,
+			"billing_status": billStatus, "cost_usd": cost,
 			"latency_ms":               strconv.FormatInt(latency, 10),
 			"ttft_ms":                  strconv.FormatInt(ttft, 10),
 			"output_tokens_per_second": throughput,

@@ -28,6 +28,34 @@ func TestProtectionPickLockHonorsContextCancellation(t *testing.T) {
 	manager.pickMu.Unlock()
 }
 
+func TestConcurrentLegacyCompletionsReleaseSeparateReservations(t *testing.T) {
+	db := newProtectionTestDB(t)
+	now := time.Now().Unix()
+	const count = 8
+	for i := 0; i < count; i++ {
+		if _, err := db.Exec("INSERT INTO account_protection_reservations(auth_id,created_at,expires_at) VALUES('a',?,?)", now, now+900); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start, done := make(chan struct{}), make(chan error, count)
+	for i := 0; i < count; i++ {
+		go func() {
+			<-start
+			done <- releaseProtectionReservation(context.Background(), db, usageRecord{Provider: "codex", AuthID: "a"})
+		}()
+	}
+	close(start)
+	for i := 0; i < count; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	var remaining int
+	if err := db.QueryRow("SELECT count(*) FROM account_protection_reservations").Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("remaining reservations %d, error %v", remaining, err)
+	}
+}
+
 func TestProtectionUsageSnapshotLockHonorsContextCancellation(t *testing.T) {
 	var manager accountProtectionManager
 	manager.usageMu.Lock()

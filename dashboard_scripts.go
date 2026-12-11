@@ -1876,10 +1876,11 @@ function providerPageHTML(name){
   return '<section data-page="'+id+'">'+
     '<div class="headline-metrics">'+
         '<div class="metric" style="--accent:var(--blue)"><div class="label">请求数</div><div class="value" id="'+id+'-requests">-</div><div class="sub" id="'+id+'-success">成功率 -</div></div>'+
-        '<div class="metric" style="--accent:var(--blue)"><div class="label">费用估算</div><div class="value" id="'+id+'-cost">-</div><div class="sub" id="'+id+'-cost-sub">按模型价格估算</div></div>'+
+        '<div class="metric" style="--accent:var(--blue)"><div class="label">已计价金额</div><div class="value" id="'+id+'-cost">-</div><div class="sub" id="'+id+'-cost-sub">按模型价格估算</div></div>'+
         '<div class="metric" style="--accent:var(--orange)"><div class="label">缓存 Token</div><div class="value" id="'+id+'-cache">-</div><div class="sub" id="'+id+'-cache-share">缓存率 -</div></div>'+
         '<div class="metric"><div class="label">成功率</div><div class="value" id="'+id+'-success-value">—</div></div>'+
     '</div>'+
+    '<details class="section pending-details" id="'+id+'-pending" hidden><summary></summary><div class="section-body"></div></details>'+
     '<section class="section" style="margin-top:8px" id="'+id+'-quota" hidden><h2><span>Codex 上游额度</span><span class="mini">来自上游响应，不是本地 Token 统计</span></h2><div class="section-body"><div class="cards" id="'+id+'-quota-windows"></div></div></section>'+
     '<section class="section extra-metrics"><h2>更多指标</h2><div class="cards section-body">'+
         '<div class="metric" style="--accent:var(--cyan)"><div class="label">总 Token</div><div class="value" id="'+id+'-total">-</div><div class="sub">当前 Provider</div></div>'+
@@ -1894,10 +1895,19 @@ function providerPageHTML(name){
     '<section class="section"><h2>Token 结构</h2><div class="section-body"><div class="mix" id="'+id+'-mix"></div></div></section>'+
     '<section class="section" style="margin-top:8px"><h2><span>供应商运营</span><button type="button" disabled id="'+id+'-edit-budget">编辑共享预算</button></h2><div class="section-body"><p class="muted" id="'+id+'-report-status" role="status"></p><div class="cards" id="'+id+'-report-cards"></div><h3>费用与用量趋势</h3><p class="muted" id="'+id+'-trend-range"></p><div class="scroll model-table-wrap" style="max-height:320px"><table><thead><tr><th>时间</th><th>请求</th><th>总 Token</th><th>估算费用</th><th>未定价 Token</th></tr></thead><tbody id="'+id+'-report-trend"></tbody></table></div></div></section>'+
     '<section class="section" style="margin-top:8px"><h2><span>模型排行</span><span class="mini">'+esc(name)+'</span></h2><div class="scroll model-table-wrap"><table><thead><tr><th>模型</th><th>Provider</th><th>请求</th><th>总 Token</th><th class="num">费用</th><th>基础单价 · 美元 / 百万 Token</th><th>性能</th><th>输入</th><th>输出</th><th>缓存</th><th>缓存率</th></tr></thead><tbody id="'+id+'-models"></tbody></table></div></section>'+
-    '<section class="section" style="margin-top:8px"><h2><span>最近请求</span><button type="button" id="'+id+'-recent-filter">全部请求 · 只看失败</button></h2><div class="scroll recent-table-wrap"><table><thead><tr><th>模型</th><th>耗时</th><th>Tokens</th><th>费用</th><th>详情</th></tr></thead><tbody id="'+id+'-recent"></tbody></table></div></section>'+
+    '<section class="section" style="margin-top:8px"><h2><span>最近请求</span><select aria-label="失败分类" id="'+id+'-failure-kind"><option value="">全部分类</option><option value="cancelled">客户端取消</option><option value="5xx">明确的上游 5xx</option><option value="unknown">失败状态未知</option><option value="legacy_599">旧 599 · 来源未区分</option><option value="after_first_token">首 Token 后失败</option></select><button type="button" id="'+id+'-recent-filter">全部请求 · 只看失败</button></h2><div class="scroll recent-table-wrap"><table><thead><tr><th>模型</th><th>耗时</th><th>Tokens</th><th>费用</th><th>详情</th></tr></thead><tbody id="'+id+'-recent"></tbody></table></div></section>'+
     '<div class="pager" id="'+id+'-report-pages"></div></section>';
 }
 const i18nEn={
+ '已计价金额':'Priced amount','预览回填':'Preview backfill','可回填请求':'Requests eligible for backfill','计价单价':'Unit rates',
+ '按上游计量单位':'Upstream measurement','计量名称':'Measurement name','上游单位':'Upstream unit','美元 / 单位':'USD per unit',
+ 'CPA 模型渠道':'CPA model channel','读取渠道模型':'Load channel models','渠道目录不可用，可手动输入模型':'Catalog unavailable. Enter a model ID manually.',
+ '客户端取消':'Client cancellation','失败状态未知':'Failure without status','旧 599 · 来源未区分':'Legacy 599 · origin unknown','首 Token 后失败':'Failure after first token',
+ '失败分类':'Failure category','全部分类':'All categories','明确的上游 5xx':'Reported upstream 5xx','无适用报价':'No applicable quote','缺少适用的分项费率':'Missing applicable rate',
+ '失败且缺计量，费用待确认':'Failed with missing usage; cost unknown','旧版估算缺价':'Unpriced legacy estimate','执行明细':'Execution details',
+ '客户端别名':'Client alias','路由模型':'Routed model','响应模型':'Response model','请求档位':'Requested tier','出站档位':'Outbound tier','响应档位':'Response tier',
+ '百万 Token':'million tokens','秒':'second','张':'image','字符':'character','笔请求':'requests','计量单位':'unit','所查价格目录':'Price catalog checked',
+
   '工作区':'Workspace','管理工具':'Management tools','更多指标':'More metrics','导航':'Navigation','供应商':'Providers',
   '在本机记住':'Remember on this device','忘记此设备':'Forget this device','密钥保存在此浏览器，同源页面脚本可读取':'Stored in this browser and accessible to same-origin scripts',
   '在本机记住':'Remember on this device','忘记此设备':'Forget this device',
@@ -2432,6 +2442,7 @@ const i18nEn={
   '次':'times'
 };
 Object.assign(i18nEn,{'每百万 Token 基础单价：输入 / 输出':'Base USD per million tokens: input / output','缓存读取':'Cache read','暂无匹配单价':'No matched rate','缺少图像计价数据':'Image billing data unavailable','缺少语音计价数据':'Audio billing data unavailable','OpenAI 兼容':'OpenAI compatible','首页':'Home','历史用量':'Usage history','账号反代':'Account pools','AI 提供商':'AI providers','账号池':'pool','账号可用':'accounts available','全部可用':'All available','次失败':'failed','次请求':'requests','本期暂无请求':'No requests in this period','无失败请求':'No failed requests','已停用':'Disabled','等待加载':'Awaiting registration','状态未知':'Unknown status','系统提示':'System notices','没有匹配的账号文件':'No matching credential files','账号文件清单读取不完整':'Credential inventory incomplete','接入点配置读取不完整':'Endpoint configuration incomplete','无法读取宿主状态，账号可用数待确认':'Host status unavailable; availability unconfirmed','数据库恢复后，较早的用量和预算可能不完整':'Database recovered; earlier usage and budgets may be incomplete','尚未发现账号文件或 AI 接入点。可在 CPA 的认证文件或 AI 提供商页面添加。':'No account files or AI endpoints found. Add one in CPA under Auth Files or AI Providers.'});
+Object.assign(i18nEn,{'宿主会话':'Host session','上游错误码':'Upstream error code','本页同一会话使用多个凭据':'Session seen on multiple credentials on this page'});
 const translatedPhrases=Object.entries(i18nEn).sort((left,right)=>right[0].length-left[0].length);
 function tr(text){
   const source=String(text??'');
@@ -2606,7 +2617,10 @@ function perfCell(r,compactRow=false){
   return '<span class="metric-stack" title="'+esc(title)+'"><b class="'+tone+'">'+fmtLatencyMs(r.avg_latency_ms)+'</b><span>首包 '+fmtLatencyMs(r.avg_ttft_ms)+'</span><span>'+avgThroughput(r.output_tokens_per_second)+'</span></span>';
 }
 function tierText(v){v=String(v||'').trim(); if(!v)return ''; const lower=v.toLowerCase(); if(lower==='default'||lower==='standard')return ''; if(lower==='priority')return '优先'; if(lower==='flex')return '弹性'; return v}
-function requestStatusText(r){const code=Number(r.status_code||0)||((r.failed||false)?599:200); return (r.failed?('失败 '+code):('HTTP '+code))}
+function requestStatusText(r){
+ const labels={cancelled:'客户端取消',unknown:'失败状态未知',legacy_599:'旧 599 · 来源未区分'};
+ return [labels[r.failure_category]?tr(labels[r.failure_category]):(r.failed?tr('失败')+' '+(r.status_code||'—'):'HTTP '+(r.status_code||200)),r.execution?.after_first_token?tr('首 Token 后失败'):''].filter(Boolean).join(' · ');
+}
 function summaryWindowCacheKey(win){return String(win||'24h')+'|2000'}
 function showCachedSummaryForWindow(win){
   if(activePage==='overview'||homePool())return false;
@@ -2866,7 +2880,7 @@ async function loadActiveProviderReport(force=false){
   const controller=new AbortController();
   state.controller=controller;
   setProviderReportStatus(state,'正在加载供应商报表...');
-  const params=new URLSearchParams({provider:state.provider,window:state.window,model_page:state.modelPage,recent_page:state.recentPage,recent_status:failedReportProvider===state.provider?'failed':'all'});
+  const params=new URLSearchParams({provider:state.provider,window:state.window,model_page:state.modelPage,recent_page:state.recentPage,recent_status:state.category||(failedReportProvider===state.provider?'failed':'all')});
   if(!historicalDetail)params.set('view','module');
   try{
     const response=await fetch(providerReportApi+'?'+params,{headers:{Authorization:'Bearer '+managementKey(),Accept:'application/json'},signal:controller.signal});
@@ -2902,14 +2916,30 @@ function renderProviderReport(state){
   if(lastData)renderSingleProviderPage(lastData,state.provider);
   const toggle=document.getElementById(id+'-recent-filter');
   toggle.textContent=tr(failedReportProvider===state.provider?'仅失败 · 显示全部':'全部请求 · 只看失败');
-  toggle.onclick=()=>{failedReportProvider=failedReportProvider===state.provider?'':state.provider;state.recentPage=1;loadActiveProviderReport(true)};
+  toggle.onclick=()=>{state.category='';failedReportProvider=failedReportProvider===state.provider?'':state.provider;state.recentPage=1;loadActiveProviderReport(true)};
+  const kind=document.getElementById(id+'-failure-kind');
+  kind.value=state.category||'';
+  kind.onchange=()=>{state.category=kind.value;failedReportProvider=kind.value?state.provider:'';state.recentPage=1;loadActiveProviderReport(true)};
+  const pending=document.getElementById(id+'-pending'),totals=report.totals;
+  document.getElementById(id+'-cost').textContent=money(totals.cost_usd-totals.legacy_usd);
+  document.getElementById(id+'-cost-sub').textContent=tr('旧版估算')+' '+money(totals.legacy_usd||0);
+  pending.hidden=!totals.pending_requests;
+  pending.querySelector('summary').textContent=fmt(totals.pending_requests)+' '+tr('笔待计价')+' · '+fmt(totals.unpriced_tokens)+' Token';
+  const reasons={no_quote:'无适用报价',incomplete_rate:'缺少适用的分项费率',failed_missing_usage:'失败且缺计量，费用待确认',missing_usage:'缺少计量数据',legacy_pending:'旧版估算缺价'};
+  const groups=(report.pending||[]).map(g=>{
+   const label=tr(reasons[g.reason]||g.reason);
+   return '<li><button class="rate-link" type="button" data-focus="'+esc(JSON.stringify(['pending',state.provider,g.model,g.reason]))+'" data-model="'+esc(g.model)+'" data-endpoint="'+esc(state.provider)+'" data-status="'+esc(label)+'">'+esc(g.model)+'</button> · '+esc(label)+' · '+fmt(g.requests)+' '+esc(tr('笔请求'))+' · '+fmt(g.tokens)+' Token</li>';
+  }).join('');
+  const detail=pending.querySelector('.section-body');
+  const markup='<p>'+esc(tr('所查价格目录'))+' · '+esc(report.catalog==='custom'?tr('自定义价格目录'):report.catalog)+' · '+esc(tr('最近检查'))+' '+esc(rateDate(report.last_price_check))+'</p><ul>'+groups+'</ul>';
+  if(detail.innerHTML!==markup)detail.innerHTML=markup;
   const budget=report.budget||{};
   const budgetLabels={not_configured:'未设置预算',invalid_config:'预算配置无效',warning:'接近预算',over:'达到或超过预算',under:'预算内',incomplete:'估算不完整'};
   const budgetText=budget.limit_usd>0?money(budget.cost_usd)+' / '+money(budget.limit_usd):tr(budgetLabels[budget.status]);
   const details=[budget.month,money(budget.cost_usd-budget.legacy_usd)+' '+tr('已计价'),money(budget.legacy_usd||0)+' '+tr('旧版估算'),fmt(budget.pending_requests)+' '+tr('笔待计价'),budget.limit_usd>0?tr(budgetLabels[budget.status]):'',budget.unpriced_tokens>0&&budget.status!=='incomplete'?tr('估算不完整'):'',tr('仅估算，不是实际上游账单')].filter(Boolean).join(' · ');
   const card=(label,value,detail='',tone='')=>'<div class="metric"><div class="label">'+esc(label)+'</div><div class="value '+tone+'">'+esc(value)+'</div><div class="sub">'+esc(detail)+'</div></div>';
-  const statusLabels={ok:'成功','401':'HTTP 401','402':'HTTP 402','403':'HTTP 403','429':'HTTP 429','5xx':'HTTP 5xx',other:'其他状态'};
-  document.getElementById(id+'-report-cards').innerHTML=card(tr('共享月预算'),budgetText,details,budget.status==='over'?'bad':budget.status==='warning'?'warn':'')+Object.keys(statusLabels).map(status=>card(tr(statusLabels[status]),fmt((report.statuses||{})[status]))).join('');
+  const statusLabels={ok:'成功','401':'HTTP 401','402':'HTTP 402','403':'HTTP 403','429':'HTTP 429','5xx':'HTTP 5xx',cancelled:'客户端取消',unknown:'失败状态未知',legacy_599:'旧 599 · 来源未区分',other:'其他状态'};
+  document.getElementById(id+'-report-cards').innerHTML=card(tr('共享月预算'),budgetText,details,budget.status==='over'?'bad':budget.status==='warning'?'warn':'')+Object.keys(statusLabels).filter(s=>!['cancelled','unknown','legacy_599'].includes(s)||report.statuses[s]>0).map(status=>card(tr(statusLabels[status]),fmt((report.statuses||{})[status]))).join('');
   document.getElementById(id+'-trend-range').textContent=[report.trend_start,report.trend_end].filter(Boolean).join(' — ')+(report.trend_truncated?' · '+tr('仅显示最近 240 个时间桶，全期总计见上方'):'');
   document.getElementById(id+'-report-trend').innerHTML=(report.trend||[]).slice().reverse().map(point=>'<tr><td>'+esc(point.bucket)+'</td><td>'+fmt(point.requests)+'</td><td>'+compact(point.total_tokens)+'</td><td>'+esc(money(point.cost_usd))+'</td><td>'+compact(point.unpriced_tokens)+'</td></tr>').join('')||'<tr><td colspan="5">'+esc(tr('暂无趋势数据'))+'</td></tr>';
   renderModels(id+'-models',report.models||[]);
@@ -3279,21 +3309,41 @@ function renderModels(target,rows){
  return '<tr>'+td('<span class="model-name"><b>'+esc(r.model)+'</b>'+alias+'</span>')+td(esc(r.provider))+td(fmt(r.requests),'num')+td(compact(r.total_tokens),'num')+td('<span class="model-name">'+(r.pending_requests===r.requests?'—':money(r.cost_usd))+'<small>'+esc(note)+'</small></span>','num')+td(modelPriceCell(r))+td(perfCell(r),'num')+td(compact(r.input_tokens),'num')+td(compact(r.output_tokens),'num')+td(compact(cacheTokens(r)),'num')+td(pct(cacheRate(r)),'num')+'</tr>'
  }).join('')||'<tr><td colspan="11" class="muted">'+esc(tr('暂无模型数据'))+'</td></tr>');
 }
+function recentSessionCredentials(rows){
+  const groups=new Map();
+  for(const row of rows){
+    const info=row.execution;
+    if(!info?.session_ref||!info.credential_ref)continue;
+    if(!groups.has(info.session_ref))groups.set(info.session_ref,new Set());
+    groups.get(info.session_ref).add(info.credential_ref);
+  }
+  return groups;
+}
 function renderRecent(target,rows,mode){
+  const sessions=mode==='codex'?recentSessionCredentials(rows):new Map();
   document.getElementById(target).innerHTML=rows.map(r=>{
     const who=mode==='provider'?firstText(r.provider,r.source,r.auth_index,'unknown'):firstText(r.auth_index,r.source,'unknown');
     const model=firstText(r.model,r.alias,'-');
     const cache=cacheTokens(r),cacheWrite=cacheWriteTokens(r);
-    const price=r.cost_available||Number(r.cost_usd||0)>0?'<span class="cost-pill">'+money(r.cost_usd)+'</span>':'<span class="cost-weak">缺价格</span>';
+    const price=r.cost_available||Number(r.cost_usd||0)>0?'<span class="cost-pill">'+money(r.cost_usd)+'</span>':'<span class="cost-weak">'+esc(billLabel(r.billing_status||'pending'))+'</span>';
     const statusClass=r.failed?'danger':((Number(r.status_code||200)>=400)?'warn':'ok');
     const detail=[tierText(r.service_tier),[billLabel(r.billing_status||'legacy'),r.price_detail].filter(Boolean).join(' · ')].filter(Boolean).join(' · ');
+    const info=r.execution||{};
+    const identity=[['客户端别名',info.alias],['路由模型',info.routed_model],['响应模型',info.response_model],['请求档位',info.requested_tier],['出站档位',info.outbound_tier],['响应档位',info.response_tier]].filter(pair=>pair[1]);
+    const measures=(info.measurements||[]).map(m=>[m.name,m.value==null?'—':String(m.value)+' '+(m.unit||'')]);
+    if(info.session_ref)identity.push(['宿主会话',info.session_ref]);
+    if(info.upstream_code)identity.push(['上游错误码',info.upstream_code]);
+    const crossed=sessions.get(info.session_ref)?.size>1;
+    const notice=crossed?'<span class="status-pill warn">'+esc(tr('本页同一会话使用多个凭据'))+'</span>':'';
+    const lines=identity.concat(measures);
+    const more=lines.length?'<details><summary>'+esc(tr('执行明细'))+'</summary>'+lines.map(([k,v])=>'<div>'+esc(tr(k))+' · '+esc(v)+'</div>').join('')+'</details>':'';
     const reasoning=r.reasoning_effort?('推理 '+r.reasoning_effort+' · '):'';
     return '<tr>'+
       td('<div class="recent-model"><div class="recent-primary"><span class="model-chip" title="'+esc(firstText(r.model,model))+'">'+esc(model)+'</span></div><span class="recent-sub" title="'+esc(who+' · '+(r.time||'-'))+'">'+esc(who)+' · '+esc(r.time||'-')+'</span></div>','recent-model')+
       td('<div class="recent-badges"><span class="latency-pill '+latencyTone(r.latency_ms)+'">'+fmtLatencyMs(r.latency_ms)+'</span><span class="latency-pill '+latencyTone(r.ttft_ms)+'">'+fmtLatencyMs(r.ttft_ms)+'</span></div><span class="token-sub">流 · '+esc(throughput(r))+'</span>')+
       td('<span class="token-main">'+fmt(r.input_tokens)+' / '+fmt(r.output_tokens)+'</span><span class="token-sub">缓存 ↓ '+compact(cache)+(cacheWrite?(' · 写入 ↑ '+compact(cacheWrite)):'')+(r.reasoning_tokens?(' · 推理 '+compact(r.reasoning_tokens)):'')+'</span>','num')+
       td(price,'num')+
-      td('<span class="detail-main">'+esc(detail)+'</span><span class="detail-sub">'+reasoning+'<span class="status-pill '+statusClass+'">'+esc(requestStatusText(r))+'</span></span>')+
+      td('<span class="detail-main">'+esc(detail)+'</span><span class="detail-sub">'+reasoning+'<span class="status-pill '+statusClass+'">'+esc(requestStatusText(r))+'</span></span>'+notice+more)+
     '</tr>';
   }).join('') || '<tr><td colspan="5" class="muted">暂无请求记录</td></tr>';
 }

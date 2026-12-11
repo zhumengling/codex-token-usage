@@ -27,9 +27,11 @@ const dashboardBody = `</style>
 <dialog id="rate-panel" aria-labelledby="rate-heading" data-no-i18n>
  <header><div><small id="rate-endpoint"></small><h2 id="rate-heading"></h2></div><button type="button" id="rate-close" aria-label="关闭">×</button></header>
  <div id="rate-content"></div><p id="rate-message" role="status"></p>
- <form id="rate-form" hidden><h3>接入点专属报价</h3><label>计价方式<select name="kind"><option value="contract">合同价</option><option value="binding">绑定等价模型</option></select></label>
+ <form id="rate-form" hidden><h3>接入点专属报价</h3><label>计价方式<select name="kind"><option value="contract">合同价</option><option value="meter">按上游计量单位</option><option value="binding">绑定等价模型</option></select></label>
  <div class="rate-fields"><label>输入 · $ / 百万 Token<input name="input" type="number" min="0" max="1000000000" step="any" required></label><label>输出 · $ / 百万 Token<input name="output" type="number" min="0" max="1000000000" step="any" required></label><label>缓存读取 · $ / 百万 Token<input name="cache" type="number" min="0" max="1000000000" step="any"></label></div>
- <label class="rate-binding" hidden>上游模型标识<input name="binding" maxlength="256" disabled required></label><label>生效日期（UTC）<input name="effective" type="date" required></label><button type="submit">保存费率</button></form>
+ <fieldset class="meter-fields" hidden disabled><label>计量名称<input name="meterName" maxlength="192" required placeholder="plugin:credits"></label><label>上游单位<input name="meterUnit" maxlength="64" required></label><label>美元 / 单位<input name="meterUSD" type="number" min="0" max="1000000000" step="any" required></label></fieldset>
+ <div class="rate-channel" hidden><label>CPA 模型渠道<input name="channel" maxlength="128"></label><button type="button" id="load-candidates">读取渠道模型</button><span id="candidate-source" role="status"></span><datalist id="channel-candidates"></datalist></div>
+ <label class="rate-binding" hidden>上游模型标识<input list="channel-candidates" name="binding" maxlength="256" disabled required></label><label>生效日期（UTC）<input name="effective" type="date" required></label><button type="submit">预览回填</button></form>
  </dialog><main>
   <header class="hero">
     <div class="page-heading"><button type="button" id="nav-toggle" class="ghost" aria-expanded="false" aria-controls="navigation">导航</button><div class="title-block"><h1 id="page-title" tabindex="-1" data-no-i18n>首页</h1><div id="status" class="status" role="status" aria-live="polite"></div></div></div>
@@ -223,7 +225,7 @@ const dashboardBody = `</style>
       <label class="form-row"><span>接入点</span><select id="log-export-provider"><option value="">全部接入点</option></select></label>
       <label class="form-row"><span>日期</span><input id="log-export-date" type="date"></label>
       <label class="form-row"><span>模型</span><select id="log-export-model"><option value="">全部模型</option></select></label>
-      <label class="form-row"><span>状态</span><select id="log-export-status"><option value="all">全部状态</option><option value="success">成功</option><option value="failed">失败</option><option value="401">401</option><option value="402">402</option><option value="403">403</option><option value="429">429</option><option value="5xx">5xx</option></select></label>
+      <label class="form-row"><span>状态</span><select id="log-export-status"><option value="all">全部状态</option><option value="success">成功</option><option value="failed">失败</option><option value="401">401</option><option value="402">402</option><option value="403">403</option><option value="429">429</option><option value="5xx">5xx</option><option value="cancelled">客户端取消</option><option value="unknown">失败状态未知</option><option value="legacy_599">旧 599 · 来源未区分</option><option value="after_first_token">首 Token 后失败</option></select></label>
       <label class="form-row"><span>格式</span><select id="log-export-format"><option value="csv">CSV</option><option value="json">JSON</option></select></label>
       <div id="log-export-status-text" class="modal-status" role="status" aria-live="polite">按当前页面范围导出请求日志。</div>
     </div>

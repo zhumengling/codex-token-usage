@@ -103,3 +103,59 @@ INSERT INTO autoban_bans (
 		t.Fatalf("merged row count=%d auth_id=%q reason=%q reset_at=%d", count, authID, reason, resetAt)
 	}
 }
+
+func TestCodex429KeepsDeadlineThroughWeakerSignals(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	db, _, err := s.open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	limited := usageRecord{Provider: "codex", AuthID: "a.json", AuthIndex: "index-a", AuthFile: "a.json", AuthType: "oauth", Failed: true, RequestedAt: time.Unix(now, 0)}
+	full, reset := 100.0, now+7200
+	if err := recordAutobanIfNeeded(ctx, db, limited, 429, &full, &reset, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	check := func(stage string, wantActive int) {
+		t.Helper()
+		var active int
+		var deadline int64
+		if err := db.QueryRow("SELECT active,reset_at FROM autoban_bans WHERE auth_id='a.json'").Scan(&active, &deadline); err != nil {
+			t.Fatal(err)
+		}
+		if active != wantActive || deadline != reset {
+			t.Errorf("%s: active=%d deadline=%d, want %d/%d", stage, active, deadline, wantActive, reset)
+		}
+	}
+	if err := recordAutobanIfNeeded(ctx, db, limited, 429, nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	check("429 without headers", 1)
+	insertQuotaSnapshotForTest(t, s, limited.AuthID, limited.AuthIndex, "", limited.AuthFile, 0, 2, 4)
+	if _, err := db.Exec("UPDATE quota_trigger_runs SET started_at=?,finished_at=?", now-20, now-15); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileAutobansWithQuotaSnapshots(ctx, db, now); err != nil {
+		t.Fatal(err)
+	}
+	check("older snapshot", 1)
+	success := limited
+	success.Failed = false
+	success.RequestedAt = time.Unix(now-10, 0)
+	if err := clearRecoveredAuthStateIfNeeded(ctx, db, success, 200); err != nil {
+		t.Fatal(err)
+	}
+	check("delayed success", 1)
+	success.RequestedAt = time.Unix(now+5, 0)
+	success.AuthType = "apikey"
+	if err := clearRecoveredAuthStateIfNeeded(ctx, db, success, 200); err != nil {
+		t.Fatal(err)
+	}
+	check("different credential type", 1)
+	success.AuthType = "oauth"
+	if err := clearRecoveredAuthStateIfNeeded(ctx, db, success, 200); err != nil {
+		t.Fatal(err)
+	}
+	check("new successful execution", 0)
+}

@@ -72,8 +72,8 @@ func queryRecentPage(ctx context.Context, db *sql.DB, providerExpr, where string
 	query := `
 SELECT id, requested_at, ` + providerExpr + ` AS provider_key, provider, ` + publicUsageIdentitySQL("auth_index") + `, ` + publicUsageIdentitySQL("source") + `, model, alias, reasoning_effort, service_tier,
 latency_ms, ttft_ms, status_code, failed, total_tokens, input_tokens, output_tokens, reasoning_tokens,
-cached_tokens, cache_read_tokens, cache_creation_tokens,coalesce(b.status,'legacy') AS bill_status,coalesce(b.cost,0) AS bill_cost
-FROM usage_events LEFT JOIN (SELECT event_id,status,cost FROM usage_bill) b ON b.event_id=id
+cached_tokens, cache_read_tokens, cache_creation_tokens,coalesce(b.status,'legacy') AS bill_status,coalesce(b.cost,0) AS bill_cost,coalesce(c.detail,'') AS context_json,coalesce(c.category,'') AS category
+FROM usage_events LEFT JOIN (SELECT event_id,status,cost FROM usage_bill) b ON b.event_id=id LEFT JOIN usage_context c ON c.event_id=id
 WHERE ` + where + `
 ORDER BY requested_at DESC, id DESC
 LIMIT ? OFFSET ?`
@@ -102,15 +102,15 @@ func queryProviderRecent(ctx context.Context, db *sql.DB, since int64, perProvid
 	query := `
 SELECT id, requested_at, provider_key, provider, auth_index, source, model, alias, reasoning_effort, service_tier,
 latency_ms, ttft_ms, status_code, failed, total_tokens, input_tokens, output_tokens, reasoning_tokens,
-cached_tokens, cache_read_tokens, cache_creation_tokens,bill_status,bill_cost
+cached_tokens, cache_read_tokens, cache_creation_tokens,bill_status,bill_cost,context_json,category
 FROM (
   SELECT provider_events.*,
   row_number() OVER (PARTITION BY provider_key ORDER BY requested_at DESC, id DESC) AS provider_rank
   FROM (
     SELECT id, requested_at, ` + providerExpr + ` AS provider_key, provider, ` + publicUsageIdentitySQL("auth_index") + `, ` + publicUsageIdentitySQL("source") + `, model, alias, reasoning_effort, service_tier,
     latency_ms, ttft_ms, status_code, failed, total_tokens, input_tokens, output_tokens, reasoning_tokens,
-    cached_tokens, cache_read_tokens, cache_creation_tokens,coalesce(b.status,'legacy') AS bill_status,coalesce(b.cost,0) AS bill_cost
-    FROM usage_events LEFT JOIN (SELECT event_id,status,cost FROM usage_bill) b ON b.event_id=id
+    cached_tokens, cache_read_tokens, cache_creation_tokens,coalesce(b.status,'legacy') AS bill_status,coalesce(b.cost,0) AS bill_cost,coalesce(c.detail,'') AS context_json,coalesce(c.category,'') AS category
+    FROM usage_events LEFT JOIN (SELECT event_id,status,cost FROM usage_bill) b ON b.event_id=id LEFT JOIN usage_context c ON c.event_id=id
     WHERE requested_at >= ? AND ` + usageScopeSQL("other") + `
   ) provider_events
 )
@@ -129,6 +129,7 @@ func scanRecentRows(rows *sql.Rows, prices map[string]modelPrice) ([]recentRow, 
 	var out []recentRow
 	for rows.Next() {
 		var r recentRow
+		var contextJSON string
 		var rowID int64
 		var ts int64
 		var failed int
@@ -136,12 +137,20 @@ func scanRecentRows(rows *sql.Rows, prices map[string]modelPrice) ([]recentRow, 
 		if err := rows.Scan(
 			&rowID, &ts, &r.Provider, &rawProvider, &r.AuthIndex, &r.Source, &r.Model, &r.Alias, &r.ReasoningEffort, &r.ServiceTier,
 			&r.LatencyMs, &r.TTFTMs, &r.StatusCode, &failed, &r.TotalTokens, &r.InputTokens, &r.OutputTokens,
-			&r.ReasoningTokens, &r.CachedTokens, &r.CacheReadTokens, &r.CacheCreationTokens, &r.BillingStatus, &r.CostUSD,
+			&r.ReasoningTokens, &r.CachedTokens, &r.CacheReadTokens, &r.CacheCreationTokens, &r.BillingStatus, &r.CostUSD, &contextJSON, &r.FailureCategory,
 		); err != nil {
 			return nil, err
 		}
 		r.Time = unixTime(ts)
 		r.Failed = failed != 0
+		if contextJSON != "" {
+			if err := json.Unmarshal([]byte(contextJSON), &r.Execution); err != nil {
+				return nil, err
+			}
+		}
+		if r.FailureCategory == "" {
+			r.FailureCategory = providerStatusCategory(r.StatusCode, r.Failed)
+		}
 		r.Source = safeExportLabel(r.Source)
 		costRow := costTokenRow{
 			Model:               r.Model,

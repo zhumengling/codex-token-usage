@@ -44,15 +44,17 @@ with tempfile.TemporaryDirectory() as directory, sync_playwright() as runtime:
     page.evaluate("""() => {
       const source=homeData;
       homeData={...source, pools:['codex','gemini'].map(name=>({name,total:1,states:{available:1}})),
-        endpoints:[...source.endpoints,{family:'OpenAI',name:'a6 ds flash',requests:0,failed:0,last:0},
-                   {family:'OpenAI',name:'Another compatible endpoint',requests:0,failed:0,last:0}]};
+        endpoints:[...source.endpoints,...['a6 ds flash','mimo','deepseek','openrouter','Fixture gateway'].map(name=>({family:'OpenAI',name,requests:0,failed:0,last:0}))]};
       renderHome();
       homeData=source;
     }""")
     expect(page.locator("#home-pools h3")).to_have_text(["Gemini","Codex"])
     expect(page.locator("#home-endpoints h3")).to_have_text(["Codex","OpenAI 兼容"])
     families=page.locator("#home-endpoints .module-family")
-    expect(families.nth(1).locator(".module-link")).to_have_text(["a6 ds flash","Another compatible endpoint"])
+    expect(families.nth(1).locator(".module-link")).to_have_count(5)
+    for width in [390,1440]:
+        page.set_viewport_size({"width":width,"height":900})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert families.nth(1).bounding_box()["y"] >= families.first.bounding_box()["y"] + families.first.bounding_box()["height"]
     page.evaluate("renderHome()")
     card = page.locator("#home-endpoints .module-link").first
@@ -64,6 +66,35 @@ with tempfile.TemporaryDirectory() as directory, sync_playwright() as runtime:
     expect(metrics.get_by_role("heading", name="更多指标")).to_be_visible()
     expect(metrics.get_by_text("输入 Token", exact=True)).to_be_visible()
     expect(page.locator("details.extra-metrics")).to_have_count(0)
+    pending=page.locator(".page-on .pending-details")
+    expect(pending).to_be_visible()
+    pending.locator("summary").click()
+    expect(pending.locator(".rate-link").first).to_be_visible()
+    for width in [390,1440]:
+        page.set_viewport_size({"width":width,"height":900})
+        pending.locator(".rate-link").first.click()
+        expect(page.locator("#rate-form")).to_be_visible()
+        form=page.locator("#rate-form")
+        form.locator("[name=input]").fill("2")
+        form.locator("[name=output]").fill("3")
+        form.locator("button[type=submit]").click()
+        expect(page.locator("#rate-message")).to_contain_text("可回填请求")
+        expect(form.locator("button[type=submit]")).to_have_text("保存费率")
+        form.locator("[name=input]").fill("4")
+        expect(form.locator("button[type=submit]")).to_have_text("预览回填")
+        expect(page.locator("#rate-message")).to_be_empty()
+        assert page.evaluate("""() => {
+          const list=document.createElement('dl');
+          list.innerHTML=priceFields({InputMissing:true,Prompt:0,Completion:0});
+          const prices=Array.from(list.querySelectorAll('dd'),x=>x.textContent);
+          return prices[0]==='等待报价' && prices[1].includes('0 USD') && prices[2]==='等待报价';
+        }""")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.locator("#rate-close").click()
+    category=page.locator(".page-on select[id$='-failure-kind']")
+    category.select_option("unknown")
+    page.wait_for_function("activeProviderReport.report.recent.every(r=>r.failure_category==='unknown')")
+    category.select_option("")
     page.go_back()
     expect(card).to_be_focused()
     page.locator("#window").select_option("7d")
@@ -72,6 +103,16 @@ with tempfile.TemporaryDirectory() as directory, sync_playwright() as runtime:
     expect(page.locator("#window")).to_have_value("7d")
     page.locator("#window").select_option("24h")
     page.wait_for_function("homeData.window === '24h'")
+    # Synthetic observations cover duplicate deliveries, cross-credential sessions and old hosts.
+    page.evaluate("""() => {
+      const body=document.createElement('tbody');
+      body.id='session-fixture';
+      document.body.append(body);
+      const row=(session_ref,credential_ref)=>({execution:{session_ref,credential_ref}});
+      renderRecent(body.id,[row('s','a'),row('s','a'),row('s','b'),row('other','c'),{}],'codex');
+    }""")
+    expect(page.locator("#session-fixture .warn").filter(has_text="本页同一会话使用多个凭据")).to_have_count(3)
+    page.locator("#session-fixture").evaluate("(el)=>el.remove()")
     page.emulate_media(color_scheme="dark")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.emulate_media(color_scheme="light")

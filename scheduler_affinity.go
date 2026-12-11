@@ -32,17 +32,22 @@ func schedulerAffinityKey(req schedulerPickRequest, provider string) string {
 	}
 	provider = strings.ToLower(strings.TrimSpace(firstNonEmptyString(provider, req.Provider)))
 	model := strings.ToLower(strings.TrimSpace(req.Model))
-	digest := sha256.Sum256([]byte(sessionID))
+	scope, _ := req.Options.Metadata["caller_scope"].(string)
+	digest := sha256.Sum256([]byte(scope + "\x00" + sessionID))
 	return provider + "\x00" + model + "\x00" + hex.EncodeToString(digest[:16])
 }
 
 func schedulerSessionID(req schedulerPickRequest) string {
+	if canonical, ok := req.Options.Metadata["canonical_session_id"].(string); ok && strings.TrimSpace(canonical) != "" {
+		return "host:" + strings.TrimSpace(canonical)
+	}
 	for _, item := range []struct {
 		Prefix string
 		Value  string
 	}{
-		{Prefix: "header:", Value: headerValue(req.Options.Headers, "X-Session-ID")},
 		{Prefix: "codex:", Value: firstNonEmptyString(headerValue(req.Options.Headers, "Session-Id"), headerValue(req.Options.Headers, "Session_id"))},
+		{Prefix: "header:", Value: headerValue(req.Options.Headers, "X-Session-ID")},
+		// Legacy pi Responses clients use this as their stable session identifier.
 		{Prefix: "clientreq:", Value: headerValue(req.Options.Headers, "X-Client-Request-Id")},
 	} {
 		if value := strings.TrimSpace(item.Value); value != "" {

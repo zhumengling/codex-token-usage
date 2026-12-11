@@ -9,6 +9,11 @@ import (
 var errNoRows = errors.New("no rows")
 
 const schemaSQL = `
+CREATE TABLE IF NOT EXISTS session_diagnostic_key (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  secret BLOB NOT NULL
+);
+INSERT OR IGNORE INTO session_diagnostic_key(id,secret) VALUES(1,randomblob(32));
 CREATE TABLE IF NOT EXISTS usage_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   requested_at INTEGER NOT NULL,

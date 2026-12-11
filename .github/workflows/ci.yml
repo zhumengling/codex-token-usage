@@ -46,8 +46,10 @@ jobs:
           8.0.76 3cdd1218e8e7566613d98f393e4d9f5fd96043dc0f1cc568358646d3dd9eefd0
           8.0.77 1a7ea3f968c414ed9839facfdb1c0efe34cf3038b75b2e118db143d04de1aeb3
           8.1.8 3043da238fe86cd336dc8d30eed727a0ce3e0d30c7f9ee014a50576b2f11c6c8
+          8.1.18 67ee9854c9ce27646a42d9a42d274a463d5120e4824ecf7289a6edb3f9ce7c1c
+          8.1.19 12e7cd57dd84395273ae082cf3e22eb12ab58cb34081927ff1fff105e26dd541
           RELEASES
           bash ./build.sh
-          CPA_TEST_BINARIES="$fixture_dir/8.0.76/cli-proxy-api:$fixture_dir/8.0.77/cli-proxy-api:$fixture_dir/8.1.8/cli-proxy-api" \
+          CPA_TEST_BINARIES="$fixture_dir/8.0.76/cli-proxy-api:$fixture_dir/8.0.77/cli-proxy-api:$fixture_dir/8.1.8/cli-proxy-api:$fixture_dir/8.1.18/cli-proxy-api:$fixture_dir/8.1.19/cli-proxy-api" \
             CPA_TEST_PLUGIN="$PWD/codex-token-usage.so" \
             go test -run '^TestCPAProviderIntegration$' -count=1 -v ./...

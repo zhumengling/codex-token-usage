@@ -87,7 +87,7 @@ const (
 )
 
 var (
-	pluginVersion    = "0.1.55"
+	pluginVersion    = "0.1.58"
 	pluginAuthor     = "Codex Token Usage Contributors"
 	pluginRepository = "https://github.com/zhumengling/codex-token-usage"
 )
@@ -255,12 +255,13 @@ type invalidAuthResolveResult struct {
 }
 
 type schedulerPickRequest struct {
-	Provider   string                   `json:"Provider"`
-	Providers  []string                 `json:"Providers"`
-	Model      string                   `json:"Model"`
-	Stream     bool                     `json:"Stream"`
-	Options    schedulerOptions         `json:"Options"`
-	Candidates []schedulerAuthCandidate `json:"Candidates"`
+	hostExclusions bool
+	Provider       string                   `json:"Provider"`
+	Providers      []string                 `json:"Providers"`
+	Model          string                   `json:"Model"`
+	Stream         bool                     `json:"Stream"`
+	Options        schedulerOptions         `json:"Options"`
+	Candidates     []schedulerAuthCandidate `json:"Candidates"`
 }
 
 type schedulerOptions struct {
@@ -278,9 +279,10 @@ type schedulerAuthCandidate struct {
 }
 
 type schedulerPickResponse struct {
-	AuthID          string `json:"AuthID"`
-	DelegateBuiltin string `json:"DelegateBuiltin"`
-	Handled         bool   `json:"Handled"`
+	ExcludeCandidates []string `json:"ExcludeCandidates,omitempty"`
+	AuthID            string   `json:"AuthID"`
+	DelegateBuiltin   string   `json:"DelegateBuiltin"`
+	Handled           bool     `json:"Handled"`
 }
 
 type schedulerRejectError struct {
@@ -300,6 +302,10 @@ func (e *schedulerRejectError) Error() string {
 }
 
 type usageRecord struct {
+	SessionID            string
+	RequestID            string
+	Stream               bool
+	ResponseServiceTier  string
 	BaseURL              string              `json:"BaseURL"`
 	ResponseModel        string              `json:"ResponseModel"`
 	EffectiveServiceTier string              `json:"EffectiveServiceTier"`
@@ -331,6 +337,7 @@ type usageFailure struct {
 }
 
 type usageDetail struct {
+	Measurements []usageMeasurement `json:"measurements,omitempty"`
 	mediaUsage
 	InputTokens           int64 `json:"InputTokens"`
 	OutputTokens          int64 `json:"OutputTokens"`
@@ -457,6 +464,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 			Version int `json:"schema_version"`
 		}
 		_ = json.Unmarshal(request, &protocol)
+		hostSupportsExclusion.Store(protocol.Version >= 12)
 		version := 1
 		if protocol.Version >= 11 {
 			version = 11
@@ -531,6 +539,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		if err := json.Unmarshal(request, &req); err != nil {
 			return okJSON(schedulerPickResponse{Handled: false})
 		}
+		req.hostExclusions = hostSupportsExclusion.Load()
 		mustHandle := schedulerPickRequiresPlugin(req)
 		ctx, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
 		defer cancel()
@@ -2660,12 +2669,12 @@ func (s *store) recordUsageOnce(ctx context.Context, rec usageRecord) error {
 	if rec.Detail.CacheCreationTokens <= 0 {
 		rec.Detail.CacheCreationTokens = maxInt64(rec.Detail.CacheCreation5mTokens, 0) + maxInt64(rec.Detail.CacheCreation1hTokens, 0)
 	}
-	// Guardian is a routed name; the host may identify the actual serving model.
-	if served := strings.TrimSpace(rec.ResponseModel); served != "" && len(served) <= 128 && (rec.Model == "" || strings.EqualFold(rec.Model, "codex-auto-review")) {
+	info := executionDetailFor(rec)
+	if served := strings.TrimSpace(rec.ResponseModel); served != "" && len(served) <= 128 {
 		rec.Alias = firstNonEmptyString(rec.Alias, rec.Model)
 		rec.Model = served
 	}
-	rec.ServiceTier = firstNonEmptyString(rec.EffectiveServiceTier, rec.ServiceTier)
+	rec.ServiceTier = firstNonEmptyString(rec.ResponseServiceTier, rec.EffectiveServiceTier, rec.ServiceTier)
 	total := fallbackUsageTotal(rec)
 	primaryPct := headerFloat(rec.ResponseHeaders, "x-codex-primary-used-percent")
 	secondaryPct := headerFloat(rec.ResponseHeaders, "x-codex-secondary-used-percent")
@@ -2674,9 +2683,6 @@ func (s *store) recordUsageOnce(ctx context.Context, rec usageRecord) error {
 	normalizeInt64Ptr(primaryReset)
 	normalizeInt64Ptr(secondaryReset)
 	status := rec.Failure.StatusCode
-	if rec.Failed && status == 0 {
-		status = 599
-	}
 	if isCodexAPIKeyUsageRecord(rec) {
 		primaryPct, primaryReset = providerQuotaHeaders(rec, status, "primary")
 		secondaryPct, secondaryReset = providerQuotaHeaders(rec, status, "secondary")
@@ -2691,6 +2697,16 @@ func (s *store) recordUsageOnce(ctx context.Context, rec usageRecord) error {
 		return err
 	}
 	defer tx.Rollback()
+	if id := strings.TrimSpace(rec.RequestID); id != "" {
+		result, err := tx.ExecContext(ctx, "INSERT INTO usage_execution_ids VALUES(?,?) ON CONFLICT(execution_id) DO NOTHING", id, rec.RequestedAt.Unix())
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err != nil || count == 0 {
+			return err
+		}
+	}
 	result, err := tx.ExecContext(ctx, insertSQL,
 		rec.RequestedAt.Unix(),
 		trim(rec.Provider), trim(rec.ExecutorType), trim(rec.Model), trim(rec.Alias),
@@ -2705,6 +2721,16 @@ func (s *store) recordUsageOnce(ctx context.Context, rec usageRecord) error {
 	}
 	id, err := result.LastInsertId()
 	if err != nil {
+		return err
+	}
+	if err := attachCodexObservation(ctx, tx, rec, &info); err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(info)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO usage_context VALUES(?,?,?)", id, usageCategory(status, rec.Failed), string(encoded)); err != nil {
 		return err
 	}
 	miss, err := recordBilling(ctx, tx, id, rec, total)
@@ -2766,11 +2792,7 @@ func recordInvalidAuthIfNeeded(ctx context.Context, db *sql.DB, rec usageRecord,
 	rec.AuthIndex = firstNonEmptyString(account.AuthIndex, rec.AuthIndex)
 	rec.Source = firstNonEmptyString(account.Source, rec.Source)
 	rec.Provider = "codex"
-	invalidatedAt := rec.RequestedAt.Unix()
-	if invalidatedAt <= 0 {
-		invalidatedAt = time.Now().Unix()
-	}
-	return upsertInvalidAuth(ctx, db, rec, status, reason, authID, account.AuthFile, account.AuthFileMTime, kind, invalidatedAt)
+	return upsertInvalidAuth(ctx, db, rec, status, reason, authID, account.AuthFile, account.AuthFileMTime, kind, usageEventSecond(rec))
 }
 
 func exactInvalidAuthAccountForRecord(rec usageRecord) (configuredAccount, bool) {
@@ -2819,7 +2841,8 @@ ON CONFLICT(auth_id) DO UPDATE SET
 	last_status_code=excluded.last_status_code,
   auth_file=excluded.auth_file,
   auth_file_mtime=excluded.auth_file_mtime,
-  auth_source_kind=excluded.auth_source_kind`,
+  auth_source_kind=excluded.auth_source_kind
+WHERE excluded.invalidated_at >= invalid_auths.invalidated_at`,
 		trim(authID), trim(rec.AuthIndex), trim(rec.Source), trim(rec.Provider),
 		reason, invalidatedAt, status, authFile, authFileMTime, normalizeAuthSourceKind(sourceKind),
 	)
@@ -2896,7 +2919,7 @@ func recordRepeatedForbiddenIfNeeded(ctx context.Context, db *sql.DB, rec usageR
 	rec.Source = firstNonEmptyString(account.Source, rec.Source)
 	rec.Provider = "codex"
 	reason := "403 forbidden: repeated failures for this credential/workspace"
-	return upsertInvalidAuth(ctx, db, rec, status, reason, authID, account.AuthFile, account.AuthFileMTime, kind, time.Now().Unix())
+	return upsertInvalidAuth(ctx, db, rec, status, reason, authID, account.AuthFile, account.AuthFileMTime, kind, usageEventSecond(rec))
 }
 
 func invalidAuthReasonForRecord(rec usageRecord, status int) string {
@@ -2916,62 +2939,39 @@ func codexWorkspaceDeactivatedBody(body string) bool {
 	return strings.Contains(strings.ToLower(body), "deactivated_workspace")
 }
 
+func usageEventSecond(rec usageRecord) int64 {
+	if sec := rec.RequestedAt.Unix(); sec > 0 {
+		return sec
+	}
+	return time.Now().Unix()
+}
+
 func clearRecoveredAuthStateIfNeeded(ctx context.Context, db *sql.DB, rec usageRecord, status int) error {
-	if !strings.EqualFold(trim(rec.Provider), "codex") {
+	if rec.Failed || !successfulStatusCode(status) || !strings.EqualFold(trim(rec.Provider), "codex") || isCodexAPIKeyUsageRecord(rec) {
 		return nil
 	}
-	if rec.Failed || !successfulStatusCode(status) {
-		return nil
-	}
-	changed := false
-	var invalidBefore int
-	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM invalid_auths WHERE active=1`).Scan(&invalidBefore)
 	if err := clearRecoveredInvalidAuthForRecord(ctx, db, rec); err != nil {
 		return err
 	}
-	var invalidAfter int
-	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM invalid_auths WHERE active=1`).Scan(&invalidAfter)
-	changed = invalidAfter < invalidBefore
 	aliases, strict := recoveryMatchAliasesForRecord(rec)
-	for _, alias := range aliases {
-		if strict {
-			res, err := db.ExecContext(ctx, `
-UPDATE autoban_bans
-SET active=0
-WHERE active=1
-AND (
-  lower(auth_id)=?
-  OR lower(auth_index)=?
-  OR lower(auth_file)=?
-			)`, alias, alias, alias)
-			if err != nil {
-				return err
-			}
-			if affected, _ := res.RowsAffected(); affected > 0 {
-				changed = true
-			}
-			continue
-		}
-		res, err := db.ExecContext(ctx, `
-UPDATE autoban_bans
-SET active=0
-WHERE active=1
-AND (
-  lower(auth_id)=?
-  OR lower(auth_index)=?
-  OR lower(source)=?
-		)`, alias, alias, alias)
-		if err != nil {
-			return err
-		}
-		if affected, _ := res.RowsAffected(); affected > 0 {
-			changed = true
+	columns := []string{"auth_id", "auth_index", "source"}
+	if strict {
+		columns = []string{"auth_id", "auth_index", "auth_file"}
+	}
+	condition, args := sqlLowerInCondition(columns, aliases)
+	if condition == "" {
+		return nil
+	}
+	at := usageEventSecond(rec)
+	result, err := db.ExecContext(ctx, `UPDATE autoban_bans
+SET active=0, released_at=?, release_reason='successful request'
+WHERE active=1 AND banned_at<=? AND `+condition, append([]any{at, at}, args...)...)
+	if err == nil {
+		if n, _ := result.RowsAffected(); n > 0 {
+			globalSchedulerState.invalidate()
 		}
 	}
-	if changed {
-		globalSchedulerState.invalidate()
-	}
-	return nil
+	return err
 }
 
 func clearRecoveredInvalidAuthForRecord(ctx context.Context, db *sql.DB, rec usageRecord) error {
@@ -3002,10 +3002,13 @@ func clearRecoveredInvalidAuthForRecord(ctx context.Context, db *sql.DB, rec usa
 	if len(conditions) == 0 {
 		return nil
 	}
-	_, err := db.ExecContext(ctx, `
-UPDATE invalid_auths
-SET active=0
-WHERE active=1 AND (`+strings.Join(conditions, " OR ")+`)`, args...)
+	result, err := db.ExecContext(ctx, `UPDATE invalid_auths SET active=0
+WHERE active=1 AND invalidated_at<=? AND (`+strings.Join(conditions, " OR ")+`)`, append([]any{usageEventSecond(rec)}, args...)...)
+	if err == nil {
+		if n, _ := result.RowsAffected(); n > 0 {
+			globalSchedulerState.invalidate()
+		}
+	}
 	return err
 }
 
@@ -3063,6 +3066,7 @@ func recordAutobanIfNeeded(ctx context.Context, db *sql.DB, rec usageRecord, sta
 	normalizeInt64Ptr(primaryReset)
 	normalizeInt64Ptr(secondaryReset)
 	resetAt, window, reason := classifyCodexBan(rec.ResponseHeaders, primaryPct, primaryReset, secondaryPct, secondaryReset, now)
+	bannedAt := usageEventSecond(rec)
 	globalSchedulerState.beginRestrictionWrite("codex")
 	_, err := db.ExecContext(ctx, `
 INSERT INTO autoban_bans (
@@ -3074,22 +3078,28 @@ ON CONFLICT(auth_id) DO UPDATE SET
   auth_index=excluded.auth_index,
   source=excluded.source,
   provider=excluded.provider,
-  window=excluded.window,
-  reason=excluded.reason,
-  banned_at=excluded.banned_at,
-  reset_at=excluded.reset_at,
+  banned_at=MAX(autoban_bans.banned_at, excluded.banned_at),
   active=1,
   last_status_code=excluded.last_status_code,
-  primary_used_percent=excluded.primary_used_percent,
-  primary_reset_at=excluded.primary_reset_at,
-  secondary_used_percent=excluded.secondary_used_percent,
-  secondary_reset_at=excluded.secondary_reset_at,
+  -- Keep the deadline and its evidence together. A real reset may replace an estimate.
+  (window, reason, reset_at, primary_used_percent, primary_reset_at, secondary_used_percent, secondary_reset_at) = (
+    SELECT autoban_bans.window, autoban_bans.reason, autoban_bans.reset_at, autoban_bans.primary_used_percent,
+           autoban_bans.primary_reset_at, autoban_bans.secondary_used_percent, autoban_bans.secondary_reset_at
+    WHERE autoban_bans.active=1 AND autoban_bans.reset_at > excluded.reset_at
+      AND (autoban_bans.reason<>? OR excluded.reason=?)
+    UNION ALL
+    SELECT excluded.window, excluded.reason, excluded.reset_at, excluded.primary_used_percent,
+           excluded.primary_reset_at, excluded.secondary_used_percent, excluded.secondary_reset_at
+    LIMIT 1
+  ),
   auth_file=excluded.auth_file,
   auth_file_mtime=excluded.auth_file_mtime,
   released_at=0,
-  release_reason=''`,
-		trim(authID), trim(rec.AuthIndex), trim(rec.Source), trim(rec.Provider), window, reason, now, resetAt, status,
+  release_reason=''
+WHERE autoban_bans.active=1 OR excluded.banned_at > autoban_bans.released_at`,
+		trim(authID), trim(rec.AuthIndex), trim(rec.Source), trim(rec.Provider), window, reason, bannedAt, resetAt, status,
 		primaryPct, primaryReset, secondaryPct, secondaryReset, authFile, authFileMTime,
+		unknownQuotaDeadline, unknownQuotaDeadline,
 	)
 	globalSchedulerState.finishRestrictionWrite("codex")
 	if err != nil {
@@ -4458,6 +4468,8 @@ func sanitizeTriggerError(value any) string {
 	return text
 }
 
+const unknownQuotaDeadline = "fallback: quota window metadata unavailable"
+
 func classifyCodexBan(headers map[string][]string, primaryPct *float64, primaryReset *int64, secondaryPct *float64, secondaryReset *int64, now int64) (int64, string, string) {
 	normalizeInt64Ptr(primaryReset)
 	normalizeInt64Ptr(secondaryReset)
@@ -4498,7 +4510,7 @@ func classifyCodexBan(headers map[string][]string, primaryPct *float64, primaryR
 	// Keep an unclassified 429 suppressed for one normal probe interval. This
 	// is a cooldown, not a fabricated quota window; when the upstream provides
 	// reset metadata, the real reset time above remains authoritative.
-	return now + int64((10*time.Minute)/time.Second), "rate_limit", "fallback: quota window metadata unavailable"
+	return now + int64((10*time.Minute)/time.Second), "rate_limit", unknownQuotaDeadline
 }
 
 func headerIntOrZero(headers map[string][]string, key string) sql.NullInt64 {
@@ -4647,6 +4659,9 @@ func (s *store) pickAuthOnce(ctx context.Context, req schedulerPickRequest) (sch
 		}
 		return schedulerPickResponse{AuthID: chosen.ID, Handled: true}, nil
 	}
+	if req.hostExclusions {
+		return delegateFiltered(req.Candidates, available), nil
+	}
 	chosen := pickSchedulerCandidateWithStrategy(rotationKey, affinityKey, currentCPASchedulerStrategy(), available)
 	return schedulerPickResponse{AuthID: chosen.ID, Handled: true}, nil
 }
@@ -4763,6 +4778,9 @@ func (s *store) pickXAIAuthOnce(ctx context.Context, req schedulerPickRequest) (
 	affinityKey := ""
 	if globalAccountProtection.config().SchedulerSessionAffinityEnabled {
 		affinityKey = schedulerAffinityKey(req, "xai")
+	}
+	if req.hostExclusions {
+		return delegateFiltered(req.Candidates, available), nil
 	}
 	chosen := pickSchedulerCandidateWithStrategy(schedulerRotationKey(req, "xai"), affinityKey, currentCPASchedulerStrategy(), available)
 	return schedulerPickResponse{AuthID: chosen.ID, Handled: true}, nil
@@ -4922,6 +4940,12 @@ func reconcileAutobansWithQuotaSnapshots(ctx context.Context, db *sql.DB, now in
 	for i, ban := range bans {
 		primary := primarySnapshots[i]
 		secondary := secondarySnapshots[i]
+		if primary.ObservedAt <= ban.BannedAt {
+			primary = quotaWindowSnapshot{}
+		}
+		if secondary.ObservedAt <= ban.BannedAt {
+			secondary = quotaWindowSnapshot{}
+		}
 		shouldRelease := false
 		switch strings.ToLower(strings.TrimSpace(ban.Window)) {
 		case "5h", "primary":
@@ -4936,16 +4960,19 @@ func reconcileAutobansWithQuotaSnapshots(ctx context.Context, db *sql.DB, now in
 		if !shouldRelease {
 			continue
 		}
-		_, err := db.ExecContext(ctx, `
+		result, err := db.ExecContext(ctx, `
 UPDATE autoban_bans
-SET active=0,
+SET active=0, released_at=?, release_reason='quota recovered',
   primary_used_percent=?,
   primary_reset_at=?,
   secondary_used_percent=?,
   secondary_reset_at=?
-WHERE active=1 AND auth_id=?`, nullFloatPtr(primary.Percent), nullIntPtr(primary.ResetAt), nullFloatPtr(secondary.Percent), nullIntPtr(secondary.ResetAt), ban.AuthID)
+WHERE active=1 AND auth_id=? AND banned_at=? AND reset_at=?`, now, nullFloatPtr(primary.Percent), nullIntPtr(primary.ResetAt), nullFloatPtr(secondary.Percent), nullIntPtr(secondary.ResetAt), ban.AuthID, ban.BannedAt, ban.ResetAt)
 		if err != nil {
 			return err
+		}
+		if n, _ := result.RowsAffected(); n > 0 {
+			globalSchedulerState.invalidate()
 		}
 	}
 	return nil
@@ -5272,7 +5299,7 @@ func clearRecoveredAuthStatesFromUsage(ctx context.Context, db *sql.DB) error {
 		if !hasLaterSuccessfulInvalidAuthUsage(ctx, db, invalid) {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE invalid_auths SET active=0 WHERE active=1 AND auth_id=?`, invalid.AuthID); err != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE invalid_auths SET active=0 WHERE active=1 AND auth_id=? AND invalidated_at=?`, invalid.AuthID, invalid.InvalidatedAt); err != nil {
 			return err
 		}
 		changed = true
@@ -5292,7 +5319,7 @@ func clearRecoveredAuthStatesFromUsage(ctx context.Context, db *sql.DB) error {
 		if !hasLaterSuccessfulUsage(ctx, db, rec, ban.BannedAt) {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE autoban_bans SET active=0 WHERE active=1 AND auth_id=?`, ban.AuthID); err != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE autoban_bans SET active=0 WHERE active=1 AND auth_id=? AND banned_at=? AND reset_at=?`, ban.AuthID, ban.BannedAt, ban.ResetAt); err != nil {
 			return err
 		}
 		changed = true

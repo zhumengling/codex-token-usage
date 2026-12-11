@@ -327,6 +327,15 @@ func chooseProtectedCandidateWithStrategy(states []protectionCandidate, rotation
 	if len(states) == 0 {
 		return protectionCandidate{}, false
 	}
+	if strategy == cpaSchedulerWeighted {
+		eligible := make([]protectionCandidate, 0, len(states))
+		for _, s := range states {
+			if candidateWeight(s.Candidate) > 0 {
+				eligible = append(eligible, s)
+			}
+		}
+		states = eligible
+	}
 	states = assignProtectionSelectionIDs(states)
 	bound, hasBinding := boundProtectedCandidate(states, affinityKey)
 	if hasBinding && bound.InFlight < bound.Limit {
@@ -713,39 +722,18 @@ func releaseProtectionReservation(ctx context.Context, db *sql.DB, rec usageReco
 		_, err := db.ExecContext(ctx, "DELETE FROM account_protection_reservations WHERE id=(SELECT reservation_id FROM scheduler_selections WHERE selection_id=?)", rec.SelectionID)
 		return err
 	}
-	rows, err := db.QueryContext(ctx, `
-SELECT id, auth_id, auth_index, source
-FROM account_protection_reservations
-WHERE expires_at > ?
-ORDER BY created_at, id`, time.Now().Unix())
-	if err != nil {
-		return err
-	}
-	recordAliases := normalizeAccountAliases(rec.AuthID, rec.AuthIndex, rec.Source)
-	var matchID int64
-	for rows.Next() {
-		var id int64
-		var authID, authIndex, source string
-		if err := rows.Scan(&id, &authID, &authIndex, &source); err != nil {
-			return err
-		}
-		if !aliasesOverlap(recordAliases, normalizeAccountAliases(authID, authIndex, source)) {
-			continue
-		}
-		matchID = id
-		break
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if matchID == 0 {
+	if isCodexAPIKeyUsageRecord(rec) {
 		return nil
 	}
-	_, err = db.ExecContext(ctx, `DELETE FROM account_protection_reservations WHERE id=?`, matchID)
+	// Legacy hosts have no selection ID. Match and release in one write so
+	// concurrent completions cannot both consume the same reservation.
+	condition, args := sqlLowerInCondition([]string{"auth_id", "auth_index", "source"}, normalizeAccountAliases(rec.AuthID, rec.AuthIndex, rec.Source))
+	if condition == "" {
+		return nil
+	}
+	_, err := db.ExecContext(ctx, `DELETE FROM account_protection_reservations WHERE id=(
+ SELECT id FROM account_protection_reservations WHERE expires_at>? AND `+condition+`
+ ORDER BY created_at,id LIMIT 1)`, append([]any{time.Now().Unix()}, args...)...)
 	return err
 }
 
