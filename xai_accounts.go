@@ -63,13 +63,6 @@ type xaiStateResolveResult struct {
 	Message  string `json:"message,omitempty"`
 }
 
-func isXAISchedulerRequest(req schedulerPickRequest) bool {
-	if strings.EqualFold(strings.TrimSpace(req.Provider), "xai") {
-		return true
-	}
-	return len(req.Providers) == 1 && strings.EqualFold(strings.TrimSpace(req.Providers[0]), "xai")
-}
-
 func xaiStateForRecord(rec usageRecord, status int, now int64) (state, reason string, resetAt int64) {
 	if !rec.Failed {
 		return "", "", 0

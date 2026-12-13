@@ -226,4 +226,11 @@ td,.account-table td{padding:8px 10px}
 #rate-panel dd{margin:2px 0;font-variant-numeric:tabular-nums}.rate-amounts dd{font-size:20px}.rate-meta>div,#rate-panel li{display:flex;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid var(--line)}.rate-meta dd{text-align:right;overflow-wrap:anywhere}
 #rate-panel ul{padding:0}#rate-panel li{flex-wrap:wrap}#rate-panel form label{display:grid;gap:4px;margin:8px 0;color:var(--muted)}#rate-panel form input,#rate-panel form select{width:100%}#rate-message{color:var(--blue)}
 @media(max-width:580px){.module-grid{grid-template-columns:1fr}.hero{align-items:flex-start}.module-card{padding:13px 16px;gap:7px}.module-foot time{margin-left:auto}#home-pools .module-family,#rate-panel{width:100%}}
+.native-cooldown{display:flex;justify-content:space-between;gap:14px;align-items:center;border-bottom:1px solid var(--line);padding:12px 8px;line-height:1.5}
+.native-cooldown>div{min-width:0;overflow-wrap:anywhere}
+.native-cooldown>div:last-child{text-align:right;font-variant-numeric:tabular-nums;flex-shrink:0}
+.native-cooldown span{display:block;color:var(--muted);font-size:12px}
+.native-cooldown [data-retry-at]{color:var(--accent)}
+#autoban-release-modal button[hidden]{display:none}
+@media(max-width:500px){.native-cooldown{display:block}.native-cooldown>div:last-child{display:flex;align-items:center;text-align:left;flex-wrap:wrap;gap:8px;margin-top:6px}}
 `

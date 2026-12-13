@@ -15,6 +15,9 @@ func TestParseCPASchedulerStrategy(t *testing.T) {
 		want cpaSchedulerStrategy
 	}{
 		{name: "fill first", raw: "routing:\n  strategy: fill-first\n", want: cpaSchedulerFillFirst},
+		{name: "inline routing", raw: "routing: {strategy: fill-first, session-affinity: true}\n", want: cpaSchedulerFillFirst},
+		{name: "weighted alias", raw: "routing:\n  strategy: wrr\n", want: cpaSchedulerWeighted},
+		{name: "fill alias", raw: "routing:\n  strategy: ff\n", want: cpaSchedulerFillFirst},
 		{name: "round robin", raw: "routing:\n  strategy: round-robin\n", want: cpaSchedulerRoundRobin},
 		{name: "quoted with comment", raw: "routing:\n  strategy: 'fill-first' # configured by CPA\n", want: cpaSchedulerFillFirst},
 		{name: "flat compatibility", raw: "routing.strategy: fill_first\n", want: cpaSchedulerFillFirst},
@@ -59,37 +62,27 @@ func TestSchedulerSelectionFollowsCPAStrategy(t *testing.T) {
 		{ID: "z", Provider: "codex", Priority: 1},
 		{ID: "a", Provider: "codex", Priority: 1},
 	}
-	if first := pickSchedulerCandidateWithStrategy("fill", "", cpaSchedulerFillFirst, candidates); first.ID != "a" {
+	if first := pickSchedulerCandidateByStrategy("fill", cpaSchedulerFillFirst, candidates); first.ID != "a" {
 		t.Fatalf("fill-first first=%q, want a", first.ID)
 	}
-	if second := pickSchedulerCandidateWithStrategy("fill", "", cpaSchedulerFillFirst, candidates); second.ID != "a" {
+	if second := pickSchedulerCandidateByStrategy("fill", cpaSchedulerFillFirst, candidates); second.ID != "a" {
 		t.Fatalf("fill-first second=%q, want a", second.ID)
 	}
-	if first := pickSchedulerCandidateWithStrategy("round", "", cpaSchedulerRoundRobin, candidates); first.ID != "a" {
+	if first := pickSchedulerCandidateByStrategy("round", cpaSchedulerRoundRobin, candidates); first.ID != "a" {
 		t.Fatalf("round-robin first=%q, want a", first.ID)
 	}
-	if second := pickSchedulerCandidateWithStrategy("round", "", cpaSchedulerRoundRobin, candidates); second.ID != "z" {
+	if second := pickSchedulerCandidateByStrategy("round", cpaSchedulerRoundRobin, candidates); second.ID != "z" {
 		t.Fatalf("round-robin second=%q, want z", second.ID)
 	}
 }
 
-func TestSessionAffinityOverridesFillFirstWhileBindingIsAvailable(t *testing.T) {
-	resetSchedulerSelectionState(t)
-	request := affinityTestRequest("fill-affinity")
-	key := schedulerAffinityKey(request, "codex")
-	globalSchedulerAffinity.bind(key, "b")
-	chosen := pickSchedulerCandidateWithStrategy(
-		schedulerRotationKey(request, "codex"),
-		key,
-		cpaSchedulerFillFirst,
-		affinityTestCandidates(),
-	)
-	if chosen.ID != "b" {
-		t.Fatalf("affinity fill-first choice=%q, want b", chosen.ID)
-	}
+func resetSchedulerSelectionState(t *testing.T) {
+	t.Helper()
+	globalSchedulerRotation.reset()
+	t.Cleanup(globalSchedulerRotation.reset)
 }
 
-func TestCodexRestrictedSchedulerUsesFillFirstWhenAffinityDisabled(t *testing.T) {
+func TestLegacyCodexRestrictedSchedulerFollowsStrategyWithoutBinding(t *testing.T) {
 	resetSchedulerSelectionState(t)
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.yaml")
@@ -100,11 +93,6 @@ func TestCodexRestrictedSchedulerUsesFillFirstWhenAffinityDisabled(t *testing.T)
 	t.Setenv("CPA_CONFIG_PATH", configPath)
 	resetCPASchedulerStrategyCache()
 	t.Cleanup(resetCPASchedulerStrategyCache)
-	oldCfg := globalAccountProtection.config()
-	cfg := defaultPluginConfig()
-	cfg.SchedulerSessionAffinityEnabled = false
-	globalAccountProtection.configure(cfg)
-	t.Cleanup(func() { globalAccountProtection.configure(oldCfg) })
 	s := &store{}
 	t.Cleanup(s.close)
 	db, _, err := s.open(context.Background())
@@ -112,12 +100,14 @@ func TestCodexRestrictedSchedulerUsesFillFirstWhenAffinityDisabled(t *testing.T)
 		t.Fatal(err)
 	}
 	now := time.Now().Unix()
-	if _, err := db.Exec(`
-INSERT INTO autoban_bans (auth_id, auth_index, provider, window, reason, banned_at, reset_at, active, last_status_code)
-VALUES ('blocked', 'blocked', 'codex', '5h', 'test', ?, ?, 1, 429)`, now, now+3600); err != nil {
+	if _, err := db.Exec(`INSERT INTO invalid_auths
+		(auth_id,auth_index,provider,reason,invalidated_at,active,last_status_code)
+		VALUES ('blocked','blocked','codex','invalid',?,1,401)`, now); err != nil {
 		t.Fatal(err)
 	}
-	request := affinityTestRequest("ignored-session")
+	request := schedulerPickRequest{
+		Provider: "codex", Model: "gpt-test",
+	}
 	request.Candidates = []schedulerAuthCandidate{
 		{ID: "blocked", Provider: "codex", Priority: 1, Attributes: map[string]string{"auth_index": "blocked"}},
 		{ID: "b", Provider: "codex", Priority: 1, Attributes: map[string]string{"auth_index": "b"}},
@@ -132,18 +122,67 @@ VALUES ('blocked', 'blocked', 'codex', '5h', 'test', ?, ?, 1, 429)`, now, now+36
 			t.Fatalf("fill-first response[%d]=%+v, want a", i, response)
 		}
 	}
+	if err := os.WriteFile(configPath, []byte("routing: {strategy: round-robin}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"a", "b"} {
+		response, err := s.pickAuth(context.Background(), request)
+		if err != nil || !response.Handled || response.AuthID != want {
+			t.Fatalf("round-robin got %+v, err=%v, want %s", response, err, want)
+		}
+	}
 }
 
-func TestProtectedSelectionUsesFillFirstWithinEligibleTier(t *testing.T) {
-	resetSchedulerSelectionState(t)
-	states := []protectionCandidate{
-		{Candidate: schedulerAuthCandidate{ID: "z", Priority: 1}, Limit: 5},
-		{Candidate: schedulerAuthCandidate{ID: "a", Priority: 1}, Limit: 5},
+func TestSchedulerDelegatesFilteredPoolToCPA(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	db, _, err := s.open(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ {
-		chosen, ok := chooseProtectedCandidateWithStrategy(states, "protected-fill", "", cpaSchedulerFillFirst)
-		if !ok || chosen.Candidate.ID != "a" {
-			t.Fatalf("protected fill-first[%d]=%+v ok=%v, want a", i, chosen, ok)
-		}
+	now := time.Now().Unix()
+	if _, err := db.Exec(`INSERT INTO invalid_auths
+		(auth_id,auth_index,provider,reason,invalidated_at,active,last_status_code)
+		VALUES ('blocked','blocked','codex','invalid',?,1,401)`, now); err != nil {
+		t.Fatal(err)
+	}
+	blocked := schedulerAuthCandidate{ID: "blocked", Provider: "codex", Priority: 10}
+	for _, other := range []schedulerAuthCandidate{
+		{ID: "healthy", Provider: "codex"},
+		{ID: "external", Provider: "codex", Attributes: map[string]string{"auth_type": "apikey"}},
+		{ID: "another-provider", Provider: "other"},
+	} {
+		t.Run(other.ID, func(t *testing.T) {
+			req := schedulerPickRequest{
+				hostExclusions: true, Providers: []string{"codex"}, Model: "test",
+				Candidates: []schedulerAuthCandidate{blocked, other},
+			}
+			if other.Provider != "codex" {
+				req.Providers = append(req.Providers, other.Provider)
+			}
+			got, err := s.pickAuth(ctx, req)
+			if err != nil || got.Handled || got.AuthID != "" || len(got.ExcludeCandidates) != 1 || got.ExcludeCandidates[0] != blocked.ID {
+				t.Fatalf("expected CPA to choose after excluding blocked, got %+v, err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestSchedulerRotationUsesHighestPriorityAndStableOrder(t *testing.T) {
+	var rotation schedulerRotationManager
+	candidates := []schedulerAuthCandidate{
+		{ID: "z-high", Priority: 9},
+		{ID: "low", Priority: 1},
+		{ID: "a-high", Priority: 9},
+	}
+	if got := rotation.pick("codex\x00model", candidates); got.ID != "a-high" {
+		t.Fatalf("first pick = %q, want a-high", got.ID)
+	}
+	reordered := []schedulerAuthCandidate{candidates[2], candidates[0], candidates[1]}
+	if got := rotation.pick("codex\x00model", reordered); got.ID != "z-high" {
+		t.Fatalf("second pick = %q, want z-high", got.ID)
+	}
+	if got := rotation.pick("codex\x00model", candidates); got.ID != "a-high" {
+		t.Fatalf("third pick = %q, want a-high", got.ID)
 	}
 }

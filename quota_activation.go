@@ -214,7 +214,7 @@ func (m *quotaActivationManager) config() pluginConfig {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cfg := m.cfg
-	if cfg.QuotaTriggerMaxConcurrency == 0 {
+	if cfg.QuotaActivationMaxConcurrency == 0 {
 		cfg = defaultPluginConfig()
 	}
 	return normalizePluginConfig(cfg)
@@ -935,7 +935,7 @@ func (m *quotaActivationManager) runPreview(ctx context.Context, jobID string, f
 	}
 	cfg := m.config()
 	stableIndexes := stableActivationAuthIndexes(inventory)
-	sem := make(chan struct{}, cfg.QuotaTriggerMaxConcurrency)
+	sem := make(chan struct{}, cfg.QuotaActivationMaxConcurrency)
 	var wg sync.WaitGroup
 	var jobErr error
 	var jobErrOnce sync.Once
@@ -1064,7 +1064,7 @@ func (m *quotaActivationManager) startRun(ctx context.Context, req quotaActivati
 		return quotaActivationStartResponse{}, http.StatusBadRequest, err
 	}
 	if !tryAcquireQuotaProbeGate() {
-		return quotaActivationStartResponse{}, http.StatusConflict, errors.New("periodic or one-shot quota probe is already running")
+		return quotaActivationStartResponse{}, http.StatusConflict, errors.New("one-shot quota probe is already running")
 	}
 	releaseGate := true
 	defer func() {
@@ -1194,7 +1194,7 @@ func (m *quotaActivationManager) runActivation(ctx context.Context, runID string
 		return
 	}
 	cfg := m.config()
-	sem := make(chan struct{}, cfg.QuotaTriggerMaxConcurrency)
+	sem := make(chan struct{}, cfg.QuotaActivationMaxConcurrency)
 	var wg sync.WaitGroup
 	for _, row := range accounts {
 		row := row

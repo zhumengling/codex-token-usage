@@ -26,7 +26,6 @@ type databaseDiagnostics struct {
 	SizeBytes            int64                `json:"size_bytes"`
 	UsageEvents          int64                `json:"usage_events"`
 	QuotaTriggerRuns     int64                `json:"quota_trigger_runs"`
-	AutobanRows          int64                `json:"autoban_rows"`
 	InvalidAuthRows      int64                `json:"invalid_auth_rows"`
 	LatestEventAt        string               `json:"latest_event_at,omitempty"`
 	LatestEventAgeSecs   int64                `json:"latest_event_age_seconds,omitempty"`
@@ -44,7 +43,6 @@ type authDiagnostics struct {
 	Disabled              int `json:"disabled"`
 	Expired               int `json:"expired"`
 	Invalid401            int `json:"invalid_401"`
-	Autoban429            int `json:"autoban_429"`
 	ExternalUseSuspected  int `json:"external_use_suspected"`
 	QuotaTriggerAvailable int `json:"quota_trigger_available"`
 }
@@ -126,15 +124,14 @@ type modelPriceDiagnostics struct {
 }
 
 type diagnosticsSummary struct {
-	Database     databaseDiagnostics      `json:"database"`
-	AuthFiles    authDiagnostics          `json:"auth_files"`
-	CodexAuth    xaiAuthSourceDiagnostics `json:"codex_auth"`
-	XAIAuth      xaiAuthSourceDiagnostics `json:"xai_auth"`
-	Scheduler    schedulerDiagnostics     `json:"scheduler"`
-	Providers    providerDiagnostics      `json:"providers"`
-	ModelPrices  modelPriceDiagnostics    `json:"model_prices"`
-	QuotaTrigger quotaTriggerState        `json:"quota_trigger"`
-	Retention    retentionState           `json:"retention"`
+	Database    databaseDiagnostics      `json:"database"`
+	AuthFiles   authDiagnostics          `json:"auth_files"`
+	CodexAuth   xaiAuthSourceDiagnostics `json:"codex_auth"`
+	XAIAuth     xaiAuthSourceDiagnostics `json:"xai_auth"`
+	Scheduler   schedulerDiagnostics     `json:"scheduler"`
+	Providers   providerDiagnostics      `json:"providers"`
+	ModelPrices modelPriceDiagnostics    `json:"model_prices"`
+	Retention   retentionState           `json:"retention"`
 }
 
 type dashboardAlert struct {
@@ -270,15 +267,14 @@ func execDelete(ctx context.Context, db *sql.DB, query string, cutoff int64) (in
 func buildDiagnostics(ctx context.Context, db *sql.DB, dbPath string, accounts []accountRow, providers []providerRow, invalidAuths []invalidAuthRow, autobans []autobanRow, externalAlerts []externalUseAlert) diagnosticsSummary {
 	priceState := globalModelPriceUpdater.status()
 	return diagnosticsSummary{
-		Database:     queryDatabaseDiagnostics(ctx, db, dbPath),
-		AuthFiles:    buildAuthDiagnostics(accounts, invalidAuths, autobans, externalAlerts),
-		CodexAuth:    globalCodexAuthSource.status(),
-		XAIAuth:      globalXAIAuthSource.status(),
-		Scheduler:    globalSchedulerDiagnostics.status(len(autobans)),
-		Providers:    buildProviderDiagnostics(providers),
-		ModelPrices:  buildModelPriceDiagnostics(priceState),
-		QuotaTrigger: globalQuotaTrigger.status(),
-		Retention:    globalRetentionCleaner.status(),
+		Database:    queryDatabaseDiagnostics(ctx, db, dbPath),
+		AuthFiles:   buildAuthDiagnostics(accounts, invalidAuths, externalAlerts),
+		CodexAuth:   globalCodexAuthSource.status(),
+		XAIAuth:     globalXAIAuthSource.status(),
+		Scheduler:   globalSchedulerDiagnostics.status(len(autobans)),
+		Providers:   buildProviderDiagnostics(providers),
+		ModelPrices: buildModelPriceDiagnostics(priceState),
+		Retention:   globalRetentionCleaner.status(),
 	}
 }
 
@@ -292,7 +288,6 @@ func queryDatabaseDiagnostics(ctx context.Context, db *sql.DB, path string) data
 		EarliestDetailAt: unixTime(queryMaxUnix(ctx, db, `SELECT COALESCE(MIN(requested_at),0) FROM usage_events`)),
 		UsageEvents:      queryCount(ctx, db, `SELECT COALESCE(SUM(request_count),0) FROM usage_reporting`),
 		QuotaTriggerRuns: queryCount(ctx, db, `SELECT COUNT(*) FROM quota_trigger_runs`),
-		AutobanRows:      queryCount(ctx, db, `SELECT COUNT(*) FROM autoban_bans`),
 		InvalidAuthRows:  queryCount(ctx, db, `SELECT COUNT(*) FROM invalid_auths`),
 	}
 	if ts := queryMaxUnix(ctx, db, `SELECT COALESCE(MAX(last_request_at),0) FROM usage_reporting`); ts > 0 {
@@ -328,7 +323,7 @@ func queryMaxUnix(ctx context.Context, db *sql.DB, query string) int64 {
 	return normalizeUnixSeconds(n)
 }
 
-func buildAuthDiagnostics(accounts []accountRow, invalidAuths []invalidAuthRow, autobans []autobanRow, externalAlerts []externalUseAlert) authDiagnostics {
+func buildAuthDiagnostics(accounts []accountRow, invalidAuths []invalidAuthRow, externalAlerts []externalUseAlert) authDiagnostics {
 	files := readConfiguredAuthFiles()
 	codexStatus := globalCodexAuthSource.status()
 	out := authDiagnostics{
@@ -336,7 +331,6 @@ func buildAuthDiagnostics(accounts []accountRow, invalidAuths []invalidAuthRow, 
 		Codex:                codexStatus.Accounts,
 		XAI:                  globalXAIAuthSource.status().Accounts,
 		Invalid401:           len(invalidAuths),
-		Autoban429:           count429Autobans(autobans),
 		ExternalUseSuspected: len(externalAlerts),
 	}
 	for _, file := range files {
@@ -367,19 +361,6 @@ func buildAuthDiagnostics(accounts []accountRow, invalidAuths []invalidAuthRow, 
 		}
 	}
 	return out
-}
-
-func count429Autobans(autobans []autobanRow) int {
-	count := 0
-	for _, ban := range autobans {
-		window := strings.TrimSpace(ban.Window)
-		if strings.EqualFold(window, "401") || strings.EqualFold(window, "402") || strings.EqualFold(window, "403") ||
-			ban.LastStatusCode == http.StatusUnauthorized || ban.LastStatusCode == http.StatusPaymentRequired || ban.LastStatusCode == http.StatusForbidden {
-			continue
-		}
-		count++
-	}
-	return count
 }
 
 func buildProviderDiagnostics(providers []providerRow) providerDiagnostics {
@@ -484,16 +465,6 @@ func buildAlerts(data map[string]any) []dashboardAlert {
 	if rows, ok := data["invalid_auths"].([]invalidAuthRow); ok {
 		for _, row := range rows {
 			alerts = append(alerts, dashboardAlert{ID: "invalid:" + firstNonEmptyString(row.AuthID, row.AuthIndex, row.Source), Severity: "critical", Type: "401", Scope: "account", Target: firstNonEmptyString(row.Source, row.AuthID, row.AuthIndex), Message: "账号 401 失效，已停止使用", Detail: row.Reason, CreatedAt: row.InvalidatedAtText, Active: row.Active})
-		}
-	}
-	if rows, ok := data["autobans"].([]autobanRow); ok {
-		for _, row := range rows {
-			window := strings.TrimSpace(row.Window)
-			if strings.EqualFold(window, "401") || strings.EqualFold(window, "402") || strings.EqualFold(window, "403") ||
-				row.LastStatusCode == http.StatusUnauthorized || row.LastStatusCode == http.StatusPaymentRequired || row.LastStatusCode == http.StatusForbidden {
-				continue
-			}
-			alerts = append(alerts, dashboardAlert{ID: "autoban:" + firstNonEmptyString(row.AuthID, row.AuthIndex, row.Source), Severity: "warning", Type: "429", Scope: "account", Target: firstNonEmptyString(row.Source, row.AuthID, row.AuthIndex), Message: "账号 429 自动禁用中", Detail: "恢复时间 " + row.ResetAtText, CreatedAt: row.BannedAtText, Active: row.Active})
 		}
 	}
 	if rows, ok := data["external_use_alerts"].([]externalUseAlert); ok {

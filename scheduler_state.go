@@ -21,14 +21,12 @@ type schedulerStateCache struct {
 	xaiPending       int
 	codexRestricted  bool
 	xaiRestricted    bool
-	codexResetAt     int64
 	xaiResetAt       int64
 }
 
 type schedulerRestrictionState struct {
 	codexRestricted bool
 	xaiRestricted   bool
-	codexResetAt    int64
 	xaiResetAt      int64
 }
 
@@ -43,19 +41,13 @@ func (c *schedulerStateCache) invalidate() {
 	c.mu.Unlock()
 }
 
-func (c *schedulerStateCache) needsDatabase(provider string, protectionEnabled bool) bool {
-	if protectionEnabled && strings.EqualFold(strings.TrimSpace(provider), "codex") {
-		return true
-	}
+func (c *schedulerStateCache) needsDatabase(provider string) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	now := time.Now().Unix()
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "codex":
 		if !c.codexInitialized {
-			return true
-		}
-		if c.codexRestricted && c.codexResetAt > 0 && c.codexResetAt <= now {
 			return true
 		}
 		return c.codexRestricted
@@ -76,23 +68,7 @@ func (c *schedulerStateCache) refresh(ctx context.Context, db *sql.DB) error {
 	return c.refreshWithLoader(func() (schedulerRestrictionState, error) {
 		now := time.Now().Unix()
 		var state schedulerRestrictionState
-		var activeBans, activeInvalids, activeXAI int
-		// queryActiveAutobans filters legacy rows created for external
-		// codex-api-key endpoints, so those provider 429s cannot restrict the
-		// OAuth account scheduler.
-		bans, err := queryActiveAutobans(ctx, db, now)
-		if err != nil {
-			return schedulerRestrictionState{}, err
-		}
-		for _, ban := range bans {
-			if !ban.Active || ban.ResetAt <= now || isCodexAPIKeyAutoban(ban) {
-				continue
-			}
-			activeBans++
-			if state.codexResetAt == 0 || ban.ResetAt < state.codexResetAt {
-				state.codexResetAt = ban.ResetAt
-			}
-		}
+		var activeInvalids, activeXAI int
 		if err := db.QueryRowContext(ctx, `
 SELECT COUNT(*) FROM invalid_auths WHERE active=1`).Scan(&activeInvalids); err != nil {
 			return schedulerRestrictionState{}, err
@@ -102,7 +78,7 @@ SELECT COUNT(*), COALESCE(MIN(CASE WHEN reset_at>0 THEN reset_at END),0)
 FROM xai_account_states WHERE active=1 AND (reset_at=0 OR reset_at>?)`, now).Scan(&activeXAI, &state.xaiResetAt); err != nil {
 			return schedulerRestrictionState{}, err
 		}
-		state.codexRestricted = activeBans > 0 || activeInvalids > 0
+		state.codexRestricted = activeInvalids > 0
 		state.xaiRestricted = activeXAI > 0
 		return state, nil
 	})
@@ -123,7 +99,6 @@ func (c *schedulerStateCache) refreshWithLoader(loader func() (schedulerRestrict
 	if c.codexGeneration == codexGeneration && c.codexPending == 0 {
 		c.codexInitialized = true
 		c.codexRestricted = state.codexRestricted
-		c.codexResetAt = state.codexResetAt
 	}
 	if c.xaiGeneration == xaiGeneration && c.xaiPending == 0 {
 		c.xaiInitialized = true
@@ -141,9 +116,6 @@ func (c *schedulerStateCache) setRestricted(provider string, restricted bool) {
 		c.codexInitialized = true
 		c.codexGeneration++
 		c.codexRestricted = restricted
-		if !restricted {
-			c.codexResetAt = 0
-		}
 	case "xai":
 		c.xaiInitialized = true
 		c.xaiGeneration++
@@ -215,7 +187,6 @@ func (c *schedulerStateCache) clearRestrictedIfGeneration(provider string, expec
 		c.codexInitialized = true
 		c.codexGeneration++
 		c.codexRestricted = false
-		c.codexResetAt = 0
 		return true
 	case "xai":
 		if c.xaiGeneration != expected || c.xaiPending > 0 {

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"gopkg.in/yaml.v3"
 )
 
 type cpaSchedulerStrategy string
@@ -19,7 +21,7 @@ const (
 )
 
 // schedulerRotationManager mirrors CPA's built-in round-robin behavior for
-// requests the plugin must handle itself after applying bans or protection.
+// requests the plugin must handle itself after filtering restricted accounts on older hosts.
 // CPA builds scheduler candidates from a map, so their incoming slice order is
 // not a usable rotation order.
 type schedulerRotationManager struct {
@@ -94,51 +96,33 @@ func currentCPASchedulerStrategy() cpaSchedulerStrategy {
 }
 
 func parseCPASchedulerStrategy(raw string) cpaSchedulerStrategy {
-	routingIndent := -1
-	for _, line := range strings.Split(raw, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		indent := len(line) - len(strings.TrimLeft(line, " \t"))
-		key, value, ok := strings.Cut(trimmed, ":")
-		if !ok {
-			continue
-		}
-		key = strings.ToLower(strings.TrimSpace(key))
-		value = strings.TrimSpace(value)
-		if i := strings.Index(value, " #"); i >= 0 {
-			value = strings.TrimSpace(value[:i])
-		}
-		value = strings.Trim(value, `"'`)
-		if routingIndent < 0 {
-			if key == "routing" {
-				routingIndent = indent
-				if value != "" {
-					return normalizeCPASchedulerStrategy(value)
-				}
-				continue
-			}
-			if key == "routing.strategy" || key == "routing_strategy" {
-				return normalizeCPASchedulerStrategy(value)
-			}
-			continue
-		}
-		if indent <= routingIndent {
-			break
-		}
-		if key == "strategy" {
-			return normalizeCPASchedulerStrategy(value)
+	var config struct {
+		Routing yaml.Node `yaml:"routing"`
+		Flat    string    `yaml:"routing.strategy"`
+		Legacy  string    `yaml:"routing_strategy"`
+	}
+	if err := yaml.Unmarshal([]byte(raw), &config); err != nil {
+		return cpaSchedulerRoundRobin
+	}
+	if config.Routing.Kind == yaml.ScalarNode {
+		return normalizeCPASchedulerStrategy(config.Routing.Value)
+	}
+	var routing struct {
+		Strategy string `yaml:"strategy"`
+	}
+	if config.Routing.Kind != 0 {
+		if err := config.Routing.Decode(&routing); err != nil {
+			return cpaSchedulerRoundRobin
 		}
 	}
-	return cpaSchedulerRoundRobin
+	return normalizeCPASchedulerStrategy(firstNonEmptyString(routing.Strategy, config.Flat, config.Legacy))
 }
 
 func normalizeCPASchedulerStrategy(value string) cpaSchedulerStrategy {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "weighted-round-robin":
+	case "weighted-round-robin", "weightedroundrobin", "wrr":
 		return cpaSchedulerWeighted
-	case "fill-first", "fill_first", "fillfirst", "fill":
+	case "fill-first", "fill_first", "fillfirst", "fill", "ff":
 		return cpaSchedulerFillFirst
 	case "round-robin", "round_robin", "roundrobin", "round":
 		return cpaSchedulerRoundRobin
@@ -239,7 +223,7 @@ func candidateWeight(c schedulerAuthCandidate) int64 {
 	return n
 }
 
-// A protected pick must reserve the exact chosen credential in the same transaction.
+// Older hosts require the plugin to choose a credential after filtering.
 func (m *schedulerRotationManager) pickWeighted(key string, candidates []schedulerAuthCandidate) schedulerAuthCandidate {
 	ordered := highestPrioritySchedulerCandidates(candidates)
 	m.mu.Lock()

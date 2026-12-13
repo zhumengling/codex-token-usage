@@ -183,57 +183,6 @@ func scanRecentRows(rows *sql.Rows, prices map[string]modelPrice) ([]recentRow, 
 	return out, rows.Err()
 }
 
-func queryActiveAutobans(ctx context.Context, db *sql.DB, now int64) ([]autobanRow, error) {
-	rows, err := db.QueryContext(ctx, `
-SELECT auth_id, auth_index, source, provider, window, reason, banned_at, reset_at, active, last_status_code,
-primary_used_percent, primary_reset_at, secondary_used_percent, secondary_reset_at, auth_file, auth_file_mtime
-FROM autoban_bans
-WHERE active=1 AND reset_at > ?
-ORDER BY reset_at DESC`, now)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []autobanRow
-	for rows.Next() {
-		var r autobanRow
-		var active int
-		var pp, sp sql.NullFloat64
-		var pr, sr sql.NullInt64
-		if err := rows.Scan(
-			&r.AuthID, &r.AuthIndex, &r.Source, &r.Provider, &r.Window, &r.Reason,
-			&r.BannedAt, &r.ResetAt, &active, &r.LastStatusCode, &pp, &pr, &sp, &sr, &r.AuthFile, &r.AuthFileMTime,
-		); err != nil {
-			return nil, err
-		}
-		r.Active = active != 0
-		// External codex-api-key endpoints are reported under Provider /
-		// 接入点 and must never be rendered as account autobans.
-		if isCodexAPIKeyAutoban(r) {
-			continue
-		}
-		r.BannedAtText = unixTime(r.BannedAt)
-		r.ResetAtText = unixTime(r.ResetAt)
-		if r.ResetAt > now {
-			r.SecondsRemaining = r.ResetAt - now
-		}
-		if pp.Valid {
-			r.PrimaryUsedPercent = &pp.Float64
-		}
-		if pr.Valid {
-			r.PrimaryResetAt = &pr.Int64
-		}
-		if sp.Valid {
-			r.SecondaryUsedPercent = &sp.Float64
-		}
-		if sr.Valid {
-			r.SecondaryResetAt = &sr.Int64
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
 func mergeEffectiveAutobans(bans []autobanRow, invalids []invalidAuthRow) []autobanRow {
 	if len(invalids) == 0 {
 		return dedupeAutobanRows(bans)

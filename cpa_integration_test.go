@@ -132,6 +132,7 @@ plugins:
       summary_precompute_enabled: false
 `, port, managementSecret, accessSecret, filepath.Join(parent, "auth"), withQuota.URL, withQuotaSecret, withoutQuota.URL, withoutQuotaSecret, filepath.Join(parent, "plugins"))
 	if billing {
+		config = strings.Replace(config, "routing: {retry:", "routing: {strategy: fill-first, session-affinity: true, retry:", 1)
 		config = strings.ReplaceAll(config, "alias: fixture-b", "alias: fixture-a")
 		config = strings.Replace(config, "keys: [{api-key:", "priority: 10\n    keys: [{api-key:", 1)
 		config += "\nupstream: {codex: {stream-bootstrap-buffering: true}}\n"
@@ -225,7 +226,8 @@ plugins:
 		return loadSummary() && summary.Version == pluginVersion && len(summary.Quotas) == 2
 	})
 	if billing {
-		body, code, err := request(http.MethodPost, "/v1/responses", accessSecret, `{"model":"fixture-a","input":"fixture","prompt_cache_key":"fixture-session","stream":true}`)
+		const sessionBody = `{"model":"fixture-a","input":"fixture","prompt_cache_key":"fixture-session","stream":true}`
+		body, code, err := request(http.MethodPost, "/v1/responses", accessSecret, sessionBody)
 		if err != nil || code != 200 || !strings.Contains(string(body), "response.completed") {
 			t.Fatalf("stream failover status=%d err=%v body=%s", code, err, body)
 		}
@@ -243,6 +245,14 @@ plugins:
 			default:
 				t.Fatalf("unexpected provider %+v", row)
 			}
+		}
+		body, code, err = request(http.MethodPost, "/v1/responses", accessSecret, sessionBody)
+		if err != nil || code != http.StatusOK || !strings.Contains(string(body), "response.completed") {
+			t.Fatalf("session follow-up status=%d err=%v body=%s", code, err, body)
+		}
+		waitFor("session follow-up", func() bool { return loadSummary() && summary.Totals.Requests >= 3 })
+		if summary.Totals.Requests != 3 || summary.Totals.Failed != 1 {
+			t.Fatalf("follow-up retried the failed credential: %+v", summary.Totals)
 		}
 		return
 	}

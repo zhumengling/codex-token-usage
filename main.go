@@ -87,13 +87,12 @@ const (
 )
 
 var (
-	pluginVersion    = "0.1.58"
+	pluginVersion    = "0.1.59"
 	pluginAuthor     = "Codex Token Usage Contributors"
 	pluginRepository = "https://github.com/zhumengling/codex-token-usage"
 )
 
 var globalStore = &store{}
-var globalQuotaTrigger = &quotaTriggerManager{}
 var globalModelPriceUpdater = &modelPriceUpdateManager{}
 var globalRetentionCleaner = &retentionCleaner{}
 var globalDBHealth = &dbHealthMonitor{}
@@ -137,10 +136,10 @@ type configField struct {
 }
 
 type capabilities struct {
-	SchedulerPickCancel bool `json:"scheduler_pick_cancel,omitempty"`
-	UsagePlugin         bool `json:"usage_plugin"`
-	ManagementAPI       bool `json:"management_api"`
-	Scheduler           bool `json:"scheduler"`
+	SchedulerAcrossPriorities bool `json:"scheduler_across_priorities,omitempty"`
+	UsagePlugin               bool `json:"usage_plugin"`
+	ManagementAPI             bool `json:"management_api"`
+	Scheduler                 bool `json:"scheduler"`
 }
 
 type lifecycleRequest struct {
@@ -148,26 +147,8 @@ type lifecycleRequest struct {
 }
 
 type pluginConfig struct {
-	AccountProtectionEnabled                bool
-	AccountProtectionFreeConcurrency        int
-	AccountProtectionPlusConcurrency        int
-	AccountProtectionK12Concurrency         int
-	AccountProtectionTeamConcurrency        int
-	AccountProtectionProConcurrency         int
-	AccountProtectionFreeTokenLimit         int64
-	AccountProtectionPlusTokenLimit         int64
-	AccountProtectionK12TokenLimit          int64
-	AccountProtectionTeamTokenLimit         int64
-	AccountProtectionProTokenLimit          int64
-	AccountProtectionTokenWindowSeconds     int
-	AccountProtectionReservationTTLSeconds  int
-	QuotaTriggerEnabled                     bool
-	QuotaTriggerIntervalMinutes             int
-	QuotaTriggerMode                        string
-	QuotaTriggerMaxConcurrency              int
-	QuotaTriggerTimeoutSeconds              int
-	QuotaTriggerMinAccountCooldownMinutes   int
-	SchedulerSessionAffinityEnabled         bool
+	QuotaActivationMaxConcurrency           int
+	QuotaActivationTimeoutSeconds           int
 	ModelPriceAutoUpdateEnabled             bool
 	ModelPriceUpdateIntervalHours           int
 	ModelPriceUpdateURL                     string
@@ -181,23 +162,6 @@ type pluginConfig struct {
 	SummaryCacheMaxAgeSeconds               int
 	SummaryMaintenanceIntervalSeconds       int
 	SummaryPrecomputeActiveWindowTTLSeconds int
-}
-
-type quotaTriggerState struct {
-	Enabled                   bool   `json:"enabled"`
-	Running                   bool   `json:"running"`
-	Mode                      string `json:"mode"`
-	IntervalMinutes           int    `json:"interval_minutes"`
-	MaxConcurrency            int    `json:"max_concurrency"`
-	TimeoutSeconds            int    `json:"timeout_seconds"`
-	MinAccountCooldownMinutes int    `json:"min_account_cooldown_minutes"`
-	LastRunAt                 string `json:"last_run_at,omitempty"`
-	LastRunStartedAt          string `json:"last_run_started_at,omitempty"`
-	LastSuccess               int    `json:"last_success"`
-	LastFailed                int    `json:"last_failed"`
-	LastSkipped               int    `json:"last_skipped"`
-	LastCandidates            int    `json:"last_candidates"`
-	LastError                 string `json:"last_error,omitempty"`
 }
 
 type managementRegistrationResponse struct {
@@ -259,14 +223,7 @@ type schedulerPickRequest struct {
 	Provider       string                   `json:"Provider"`
 	Providers      []string                 `json:"Providers"`
 	Model          string                   `json:"Model"`
-	Stream         bool                     `json:"Stream"`
-	Options        schedulerOptions         `json:"Options"`
 	Candidates     []schedulerAuthCandidate `json:"Candidates"`
-}
-
-type schedulerOptions struct {
-	Headers  map[string][]string `json:"Headers"`
-	Metadata map[string]any      `json:"Metadata"`
 }
 
 type schedulerAuthCandidate struct {
@@ -309,7 +266,6 @@ type usageRecord struct {
 	BaseURL              string              `json:"BaseURL"`
 	ResponseModel        string              `json:"ResponseModel"`
 	EffectiveServiceTier string              `json:"EffectiveServiceTier"`
-	SelectionID          string              `json:"SelectionID"`
 	Provider             string              `json:"Provider"`
 	ExecutorType         string              `json:"ExecutorType"`
 	Model                string              `json:"Model"`
@@ -401,7 +357,6 @@ func cliproxyPluginFree(ptr unsafe.Pointer, len C.size_t) {
 //export cliproxyPluginShutdown
 func cliproxyPluginShutdown() {
 	globalQuotaActivation.stop()
-	globalQuotaTrigger.stop()
 	globalModelPriceUpdater.stop()
 	globalRetentionCleaner.stop()
 	globalDBHealth.stop()
@@ -464,7 +419,8 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 			Version int `json:"schema_version"`
 		}
 		_ = json.Unmarshal(request, &protocol)
-		hostSupportsExclusion.Store(protocol.Version >= 12)
+		supportsExclusion := protocol.Version >= 12
+		hostSupportsExclusion.Store(supportsExclusion)
 		version := 1
 		if protocol.Version >= 11 {
 			version = 11
@@ -479,7 +435,12 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 				Logo:             "",
 				ConfigFields:     pluginConfigFields(),
 			},
-			Capabilities: capabilities{SchedulerPickCancel: version >= 11, UsagePlugin: true, ManagementAPI: true, Scheduler: true},
+			Capabilities: capabilities{
+				Scheduler: true,
+				// A blocked top tier must not hide eligible lower tiers from CPA.
+				SchedulerAcrossPriorities: supportsExclusion,
+				UsagePlugin:               true, ManagementAPI: true,
+			},
 		})
 	case "management.register":
 		return okJSON(managementRegistrationResponse{
@@ -489,7 +450,6 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 				{Method: "POST", Path: "/plugins/codex-token-usage/model-price", Description: "Save dated endpoint pricing."},
 				{Method: "GET", Path: "/plugins/codex-token-usage/provider-report", Description: "Provider usage, cost, and shared budget report."},
 				{Method: "GET", Path: "/plugins/codex-token-usage/export", Description: "Token usage CSV/JSON export."},
-				{Method: "POST", Path: "/plugins/codex-token-usage/autobans/release", Description: "Manually release active Codex 429 auto-bans."},
 				{Method: "POST", Path: "/plugins/codex-token-usage/invalid-auths/resolve", Description: "Resolve deleted, replaced, or runtime-disabled Codex 401 records."},
 				{Method: "POST", Path: "/plugins/codex-token-usage/xai-states/resolve", Description: "Resolve deleted, replaced, runtime-disabled, or manually released xAI account states."},
 				{Method: "POST", Path: "/plugins/codex-token-usage/auth-import/preview", Description: "Preview non-standard Codex auth JSON imports."},
@@ -518,22 +478,6 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 			return errorEnvelope("usage_write_failed", "Could not persist usage record"), nil
 		}
 		return okJSON(map[string]any{"stored": true})
-	case "scheduler.pick.cancel":
-		var notice struct {
-			ID string `json:"selection_id"`
-		}
-		if err := json.Unmarshal(request, &notice); err != nil || notice.ID == "" {
-			return errorEnvelope("invalid_selection", "selection_id required"), nil
-		}
-		if cancel, ok := activePicks.Load(notice.ID); ok {
-			cancel.(context.CancelFunc)()
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		if err := globalStore.cancelSelection(ctx, notice.ID); err != nil {
-			return nil, err
-		}
-		return okJSON(struct{}{})
 	case "scheduler.pick":
 		var req schedulerPickRequest
 		if err := json.Unmarshal(request, &req); err != nil {
@@ -543,10 +487,6 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		mustHandle := schedulerPickRequiresPlugin(req)
 		ctx, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
 		defer cancel()
-		if id, ok := req.Options.Metadata["selection_id"].(string); ok && id != "" {
-			activePicks.Store(id, cancel)
-			defer activePicks.Delete(id)
-		}
 		resp, err := globalStore.pickAuth(ctx, req)
 		if err != nil {
 			var reject *schedulerRejectError
@@ -556,7 +496,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 			if mustHandle || schedulerPickRequiresPlugin(req) {
 				return errorEnvelopeWithStatus(
 					"scheduler_unavailable",
-					"account protection scheduler is temporarily unavailable",
+					"account filtering is temporarily unavailable",
 					http.StatusServiceUnavailable,
 				), nil
 			}
@@ -570,13 +510,8 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 
 func pluginConfigFields() []configField {
 	return []configField{
-		{Name: "开启定时额度触发（不建议账号多的情况下开启）", Type: "boolean", Description: "是否开启 Codex 账号定时额度触发。探测结果会参与 401、402、403、429 状态管理；已处于异常不可用状态的账号会跳过后续探测，429 到 reset_at 后再恢复探测。默认关闭。"},
-		{Name: "触发间隔分钟", Type: "number", Description: "每轮触发间隔，单位分钟。默认 10。"},
-		{Name: "触发模式", Type: "enum", Description: "probe=真实极小模型请求，会消耗少量 token；旧 quota 配置会自动按 probe 执行。默认 probe。"},
-		{Name: "最大并发账号数", Type: "number", Description: "每轮最大并发触发账号数。默认 1。"},
-		{Name: "单账号超时秒数", Type: "number", Description: "单个账号触发请求超时时间，单位秒。默认 20。"},
-		{Name: "单账号最小冷却分钟", Type: "number", Description: "同一账号两次触发的最小冷却时间，单位分钟。默认 10。"},
-		{Name: "同一个Session优先固定到同一个账号", Type: "boolean", Description: "是否让插件在接管 Codex/xAI 账号调度时保持同一 Session 的账号粘性；关闭或无法绑定时遵循 CPA routing.strategy。默认开启。"},
+		{Name: "手动触发最大并发账号数", Type: "number", Description: "手动预览或触发额度时同时处理的账号数。默认 1。"},
+		{Name: "手动触发单账号超时秒数", Type: "number", Description: "手动预览或触发额度时单次请求的超时时间。默认 20 秒。"},
 		{Name: "自动更新模型价格表", Type: "boolean", Description: "是否自动下载并更新模型价格缓存。默认开启。"},
 		{Name: "模型价格更新间隔小时", Type: "number", Description: "模型价格缓存自动检查间隔，单位小时。默认 6。"},
 		{Name: "模型价格表地址", Type: "string", Description: "模型价格 JSON 下载地址。默认使用 LiteLLM 官方价格表。"},
@@ -590,19 +525,6 @@ func pluginConfigFields() []configField {
 		{Name: "summary_cache_max_age_seconds", Type: "number", Description: "summary 缓存直接复用秒数；revision 变化时会先返回短期旧缓存并异步刷新。默认 30。"},
 		{Name: "summary_maintenance_interval_seconds", Type: "number", Description: "后台状态维护间隔，单位秒；无数据变化会跳过。默认 180。"},
 		{Name: "summary_precompute_active_window_ttl_seconds", Type: "number", Description: "窗口被访问后保留为活跃预计算窗口的时间。默认 120。"},
-		{Name: "开启账号保护调度（可能会影响缓存）", Type: "boolean", Description: "按套餐并发保护和 Token 软降级；接管账号选择时可能降低长会话缓存命中率。默认关闭。"},
-		{Name: "Free 并发上限", Type: "number", Description: "Free 账号最大同时在途请求数。默认 2。"},
-		{Name: "Plus 并发上限", Type: "number", Description: "Plus 或未知套餐账号最大同时在途请求数。默认 5。"},
-		{Name: "K12 并发上限", Type: "number", Description: "K12 账号最大同时在途请求数。默认 5。"},
-		{Name: "Team 并发上限", Type: "number", Description: "Team 账号最大同时在途请求数。默认 5。"},
-		{Name: "Pro 并发上限", Type: "number", Description: "Pro 账号最大同时在途请求数。默认 10。"},
-		{Name: "Free 5 分钟 Token 上限", Type: "number", Description: "超过后仅降到候选末尾。默认 2000000。"},
-		{Name: "Plus 5 分钟 Token 上限", Type: "number", Description: "超过后仅降到候选末尾。默认 8000000。"},
-		{Name: "K12 5 分钟 Token 上限", Type: "number", Description: "超过后仅降到候选末尾。默认 8000000。"},
-		{Name: "Team 5 分钟 Token 上限", Type: "number", Description: "超过后仅降到候选末尾。默认 8000000。"},
-		{Name: "Pro 5 分钟 Token 上限", Type: "number", Description: "超过后仅降到候选末尾。默认 12000000。"},
-		{Name: "账号保护 Token 窗口秒数", Type: "number", Description: "滑动 Token 统计窗口。默认 300 秒。"},
-		{Name: "账号保护预约超时秒数", Type: "number", Description: "没有完成回调时自动释放并发名额。默认 900 秒。"},
 	}
 }
 
@@ -654,34 +576,6 @@ func handleManagement(req managementRequest) managementResponse {
 		kind := firstQuery(req.Query, "type", "accounts")
 		format := firstQuery(req.Query, "format", "csv")
 		return handleExportWithFilters(context.Background(), window, kind, format, limit, req.Query)
-	}
-	if req.Path == "/v0/management/plugins/"+pluginID+"/autobans/release" {
-		if !strings.EqualFold(req.Method, http.MethodPost) {
-			return jsonResponse(http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
-		}
-		var body autobanReleaseRequest
-		if len(req.Body) > 0 {
-			if err := json.Unmarshal(req.Body, &body); err != nil {
-				return jsonResponse(http.StatusBadRequest, map[string]any{"error": "bad_request", "message": err.Error()})
-			}
-		}
-		db, _, err := globalStore.open(context.Background())
-		if err != nil {
-			return jsonResponse(http.StatusInternalServerError, map[string]any{"error": "release_failed", "message": err.Error()})
-		}
-		result, err := releaseAutobans(context.Background(), db, body)
-		if err != nil {
-			return jsonResponse(http.StatusBadRequest, map[string]any{"error": "release_failed", "message": err.Error()})
-		}
-		if result.Released > 0 {
-			// Manual release changes the database immediately. Invalidate the
-			// scheduler fast-path so the next pick cannot retain the old ban.
-			globalSchedulerState.invalidate()
-			if err := globalSchedulerState.refresh(context.Background(), db); err != nil {
-				globalSchedulerState.invalidate()
-			}
-		}
-		return jsonResponse(http.StatusOK, result)
 	}
 	if req.Path == "/v0/management/plugins/"+pluginID+"/invalid-auths/resolve" {
 		if !strings.EqualFold(req.Method, http.MethodPost) {
@@ -1075,26 +969,8 @@ func parseInt(value string, fallback, min, max int) int {
 
 func defaultPluginConfig() pluginConfig {
 	return pluginConfig{
-		AccountProtectionEnabled:                false,
-		AccountProtectionFreeConcurrency:        2,
-		AccountProtectionPlusConcurrency:        5,
-		AccountProtectionK12Concurrency:         5,
-		AccountProtectionTeamConcurrency:        5,
-		AccountProtectionProConcurrency:         10,
-		AccountProtectionFreeTokenLimit:         2_000_000,
-		AccountProtectionPlusTokenLimit:         8_000_000,
-		AccountProtectionK12TokenLimit:          8_000_000,
-		AccountProtectionTeamTokenLimit:         8_000_000,
-		AccountProtectionProTokenLimit:          12_000_000,
-		AccountProtectionTokenWindowSeconds:     300,
-		AccountProtectionReservationTTLSeconds:  900,
-		QuotaTriggerEnabled:                     false,
-		QuotaTriggerIntervalMinutes:             10,
-		QuotaTriggerMode:                        "probe",
-		QuotaTriggerMaxConcurrency:              1,
-		QuotaTriggerTimeoutSeconds:              20,
-		QuotaTriggerMinAccountCooldownMinutes:   10,
-		SchedulerSessionAffinityEnabled:         true,
+		QuotaActivationMaxConcurrency:           1,
+		QuotaActivationTimeoutSeconds:           20,
 		ModelPriceAutoUpdateEnabled:             true,
 		ModelPriceUpdateIntervalHours:           6,
 		ModelPriceUpdateURL:                     defaultModelPriceURL,
@@ -1129,12 +1005,7 @@ func configurePlugin(request []byte) error {
 	budgets := parseProviderBudgets(raw)
 	sharedProviderBudgets.Store(&budgets)
 	cfg = normalizePluginConfig(cfg)
-	if !cfg.SchedulerSessionAffinityEnabled {
-		globalSchedulerAffinity.reset()
-	}
-	globalAccountProtection.configure(cfg)
 	globalQuotaActivation.configure(cfg)
-	globalQuotaTrigger.configure(cfg)
 	globalModelPriceUpdater.configure(cfg)
 	globalRetentionCleaner.configure(cfg)
 	globalDBHealth.configure(cfg)
@@ -1166,65 +1037,11 @@ func lifecycleConfigYAML(raw json.RawMessage) ([]byte, error) {
 
 func parsePluginConfigYAML(raw []byte, cfg pluginConfig) pluginConfig {
 	values := yamlScalars(string(raw))
-	if value, ok := configValue(values, "account_protection_enabled", "开启账号保护调度（可能会影响缓存）", "开启账号保护调度"); ok {
-		cfg.AccountProtectionEnabled = parseBoolString(value, cfg.AccountProtectionEnabled)
+	if value, ok := configValue(values, "手动触发最大并发账号数", "quota_trigger_max_concurrency", "最大并发账号数"); ok {
+		cfg.QuotaActivationMaxConcurrency = parseInt(value, cfg.QuotaActivationMaxConcurrency, 1, 32)
 	}
-	if value, ok := configValue(values, "account_protection_free_concurrency", "Free 并发上限"); ok {
-		cfg.AccountProtectionFreeConcurrency = parseInt(value, cfg.AccountProtectionFreeConcurrency, 1, 100)
-	}
-	if value, ok := configValue(values, "account_protection_plus_concurrency", "Plus 并发上限"); ok {
-		cfg.AccountProtectionPlusConcurrency = parseInt(value, cfg.AccountProtectionPlusConcurrency, 1, 100)
-	}
-	if value, ok := configValue(values, "account_protection_k12_concurrency", "K12 并发上限"); ok {
-		cfg.AccountProtectionK12Concurrency = parseInt(value, cfg.AccountProtectionK12Concurrency, 1, 100)
-	}
-	if value, ok := configValue(values, "account_protection_team_concurrency", "Team 并发上限"); ok {
-		cfg.AccountProtectionTeamConcurrency = parseInt(value, cfg.AccountProtectionTeamConcurrency, 1, 100)
-	}
-	if value, ok := configValue(values, "account_protection_pro_concurrency", "Pro 并发上限"); ok {
-		cfg.AccountProtectionProConcurrency = parseInt(value, cfg.AccountProtectionProConcurrency, 1, 100)
-	}
-	if value, ok := configValue(values, "account_protection_free_token_limit", "Free 5 分钟 Token 上限"); ok {
-		cfg.AccountProtectionFreeTokenLimit = int64(parseInt(value, int(cfg.AccountProtectionFreeTokenLimit), 1, 100_000_000))
-	}
-	if value, ok := configValue(values, "account_protection_plus_token_limit", "Plus 5 分钟 Token 上限"); ok {
-		cfg.AccountProtectionPlusTokenLimit = int64(parseInt(value, int(cfg.AccountProtectionPlusTokenLimit), 1, 100_000_000))
-	}
-	if value, ok := configValue(values, "account_protection_k12_token_limit", "K12 5 分钟 Token 上限"); ok {
-		cfg.AccountProtectionK12TokenLimit = int64(parseInt(value, int(cfg.AccountProtectionK12TokenLimit), 1, 100_000_000))
-	}
-	if value, ok := configValue(values, "account_protection_team_token_limit", "Team 5 分钟 Token 上限"); ok {
-		cfg.AccountProtectionTeamTokenLimit = int64(parseInt(value, int(cfg.AccountProtectionTeamTokenLimit), 1, 100_000_000))
-	}
-	if value, ok := configValue(values, "account_protection_pro_token_limit", "Pro 5 分钟 Token 上限"); ok {
-		cfg.AccountProtectionProTokenLimit = int64(parseInt(value, int(cfg.AccountProtectionProTokenLimit), 1, 100_000_000))
-	}
-	if value, ok := configValue(values, "account_protection_token_window_seconds", "账号保护 Token 窗口秒数"); ok {
-		cfg.AccountProtectionTokenWindowSeconds = parseInt(value, cfg.AccountProtectionTokenWindowSeconds, 30, 3600)
-	}
-	if value, ok := configValue(values, "account_protection_reservation_ttl_seconds", "账号保护预约超时秒数"); ok {
-		cfg.AccountProtectionReservationTTLSeconds = parseInt(value, cfg.AccountProtectionReservationTTLSeconds, 30, 7200)
-	}
-	if value, ok := configValue(values, "quota_trigger_enabled", "开启定时额度触发（不建议账号多的情况下开启）", "开启定时额度触发"); ok {
-		cfg.QuotaTriggerEnabled = parseBoolString(value, cfg.QuotaTriggerEnabled)
-	}
-	if value, ok := configValue(values, "quota_trigger_interval_minutes", "触发间隔分钟"); ok {
-		cfg.QuotaTriggerIntervalMinutes = parseInt(value, cfg.QuotaTriggerIntervalMinutes, 1, 1440)
-	}
-	if value, ok := configValue(values, "quota_trigger_mode", "触发模式"); ok {
-		cfg.QuotaTriggerMode = value
-	}
-	if value, ok := configValue(values, "quota_trigger_max_concurrency", "最大并发账号数"); ok {
-		cfg.QuotaTriggerMaxConcurrency = parseInt(value, cfg.QuotaTriggerMaxConcurrency, 1, 32)
-	}
-	if value, ok := configValue(values, "quota_trigger_timeout_seconds", "单账号超时秒数"); ok {
-		cfg.QuotaTriggerTimeoutSeconds = parseInt(value, cfg.QuotaTriggerTimeoutSeconds, 3, 300)
-	}
-	if value, ok := configValue(values, "quota_trigger_min_account_cooldown_minutes", "单账号最小冷却分钟"); ok {
-		cfg.QuotaTriggerMinAccountCooldownMinutes = parseInt(value, cfg.QuotaTriggerMinAccountCooldownMinutes, 1, 1440)
-	}
-	if value, ok := configValue(values, "scheduler_session_affinity_enabled", "session_affinity_enabled", "同一个Session优先固定到同一个账号"); ok {
-		cfg.SchedulerSessionAffinityEnabled = parseBoolString(value, cfg.SchedulerSessionAffinityEnabled)
+	if value, ok := configValue(values, "手动触发单账号超时秒数", "quota_trigger_timeout_seconds", "单账号超时秒数"); ok {
+		cfg.QuotaActivationTimeoutSeconds = parseInt(value, cfg.QuotaActivationTimeoutSeconds, 3, 300)
 	}
 	if value, ok := configValue(values, "model_price_auto_update_enabled", "自动更新模型价格表"); ok {
 		cfg.ModelPriceAutoUpdateEnabled = parseBoolString(value, cfg.ModelPriceAutoUpdateEnabled)
@@ -1278,22 +1095,8 @@ func configValue(values map[string]string, keys ...string) (string, bool) {
 }
 
 func normalizePluginConfig(cfg pluginConfig) pluginConfig {
-	cfg.AccountProtectionFreeConcurrency = clampInt(cfg.AccountProtectionFreeConcurrency, 1, 100)
-	cfg.AccountProtectionPlusConcurrency = clampInt(cfg.AccountProtectionPlusConcurrency, 1, 100)
-	cfg.AccountProtectionK12Concurrency = clampInt(cfg.AccountProtectionK12Concurrency, 1, 100)
-	cfg.AccountProtectionTeamConcurrency = clampInt(cfg.AccountProtectionTeamConcurrency, 1, 100)
-	cfg.AccountProtectionProConcurrency = clampInt(cfg.AccountProtectionProConcurrency, 1, 100)
-	cfg.AccountProtectionFreeTokenLimit = int64(clampInt(int(cfg.AccountProtectionFreeTokenLimit), 1, 100_000_000))
-	cfg.AccountProtectionPlusTokenLimit = int64(clampInt(int(cfg.AccountProtectionPlusTokenLimit), 1, 100_000_000))
-	cfg.AccountProtectionK12TokenLimit = int64(clampInt(int(cfg.AccountProtectionK12TokenLimit), 1, 100_000_000))
-	cfg.AccountProtectionTeamTokenLimit = int64(clampInt(int(cfg.AccountProtectionTeamTokenLimit), 1, 100_000_000))
-	cfg.AccountProtectionProTokenLimit = int64(clampInt(int(cfg.AccountProtectionProTokenLimit), 1, 100_000_000))
-	cfg.AccountProtectionTokenWindowSeconds = clampInt(cfg.AccountProtectionTokenWindowSeconds, 30, 3600)
-	cfg.AccountProtectionReservationTTLSeconds = clampInt(cfg.AccountProtectionReservationTTLSeconds, 30, 7200)
-	cfg.QuotaTriggerIntervalMinutes = clampInt(cfg.QuotaTriggerIntervalMinutes, 1, 1440)
-	cfg.QuotaTriggerMaxConcurrency = clampInt(cfg.QuotaTriggerMaxConcurrency, 1, 32)
-	cfg.QuotaTriggerTimeoutSeconds = clampInt(cfg.QuotaTriggerTimeoutSeconds, 3, 300)
-	cfg.QuotaTriggerMinAccountCooldownMinutes = clampInt(cfg.QuotaTriggerMinAccountCooldownMinutes, 1, 1440)
+	cfg.QuotaActivationMaxConcurrency = clampInt(cfg.QuotaActivationMaxConcurrency, 1, 32)
+	cfg.QuotaActivationTimeoutSeconds = clampInt(cfg.QuotaActivationTimeoutSeconds, 3, 300)
 	cfg.ModelPriceUpdateIntervalHours = clampInt(cfg.ModelPriceUpdateIntervalHours, 1, 168)
 	cfg.ModelPriceUpdateTimeoutSeconds = clampInt(cfg.ModelPriceUpdateTimeoutSeconds, 3, 300)
 	cfg.UsageRetentionDays = clampInt(cfg.UsageRetentionDays, 7, 3650)
@@ -1316,17 +1119,6 @@ func normalizePluginConfig(cfg pluginConfig) pluginConfig {
 	if strings.TrimSpace(cfg.ModelPriceUpdateURL) == "" {
 		cfg.ModelPriceUpdateURL = defaultModelPriceURL
 	}
-	mode := strings.ToLower(strings.TrimSpace(cfg.QuotaTriggerMode))
-	switch mode {
-	case "探测请求", "真实请求", "真实探测", "probe模式", "probe 模式":
-		mode = "probe"
-	case "quota", "quota mode", "只查询额度", "查询额度", "额度查询", "quota模式", "quota 模式":
-		mode = "probe"
-	}
-	if mode != "probe" {
-		mode = "probe"
-	}
-	cfg.QuotaTriggerMode = mode
 	return cfg
 }
 
@@ -1479,19 +1271,7 @@ func initializeSQLiteStore(ctx context.Context, db *sql.DB) error {
 	if err := ensureQuotaActivationColumns(ctx, db); err != nil {
 		return err
 	}
-	if err := ensureAutobanBanColumns(ctx, db); err != nil {
-		return err
-	}
-	if err := mergeAutobanIdentityDuplicates(ctx, db); err != nil {
-		return err
-	}
 	if err := ensureInvalidAuthColumns(ctx, db); err != nil {
-		return err
-	}
-	// API-key endpoints are provider endpoints, not Codex OAuth accounts.  Older
-	// versions could persist a 429 for the raw `sk-*` source in autoban_bans;
-	// retire those rows during startup so they cannot affect the scheduler or UI.
-	if err := cleanupExternalCodexAutobans(ctx, db); err != nil {
 		return err
 	}
 	if err := cleanupExternalCodexInvalidAuths(ctx, db); err != nil {
@@ -2220,8 +2000,7 @@ func (m *summaryMaintenanceManager) lightMaintenanceEnough(revision storeRevisio
 }
 
 func storeRevisionResetDue(revision storeRevision, now int64) bool {
-	return (revision.NextBanResetAt > 0 && revision.NextBanResetAt <= now) ||
-		(revision.NextXAIResetAt > 0 && revision.NextXAIResetAt <= now)
+	return revision.NextXAIResetAt > 0 && revision.NextXAIResetAt <= now
 }
 
 func (s *store) runSummaryMaintenance(ctx context.Context) error {
@@ -2235,22 +2014,13 @@ func (s *store) runSummaryMaintenanceMode(ctx context.Context, mode string) erro
 			return struct{}{}, err
 		}
 		now := time.Now().Unix()
-		if err := expireAutobans(ctx, db, now); err != nil {
-			return struct{}{}, err
-		}
 		if err := expireXAIStates(ctx, db, now); err != nil {
-			return struct{}{}, err
-		}
-		if err := backfillAutobansFromUsage(ctx, db, now); err != nil {
 			return struct{}{}, err
 		}
 		if err := backfillWorkspaceDeactivatedAuthsFromUsage(ctx, db); err != nil {
 			return struct{}{}, err
 		}
 		if err := backfillWorkspaceDeactivatedAuthsFromQuotaTriggerRuns(ctx, db); err != nil {
-			return struct{}{}, err
-		}
-		if err := reconcileAutobansWithQuotaSnapshots(ctx, db, now); err != nil {
 			return struct{}{}, err
 		}
 		if err := clearRecoveredAuthStatesFromUsage(ctx, db); err != nil {
@@ -2266,9 +2036,6 @@ func (s *store) runSummaryMaintenanceMode(ctx context.Context, mode string) erro
 			return struct{}{}, err
 		}
 		if err := clearReplacedInvalidAuths(ctx, db); err != nil {
-			return struct{}{}, err
-		}
-		if err := clearReplacedAutobans(ctx, db); err != nil {
 			return struct{}{}, err
 		}
 		if err := clearReplacedOrMissingXAIStates(ctx, db); err != nil {
@@ -2290,9 +2057,6 @@ func normalizeStoredResetColumns(ctx context.Context, db *sql.DB) error {
 	statements := []string{
 		`UPDATE usage_events SET primary_reset_at = CAST(primary_reset_at / 1000 AS INTEGER) WHERE primary_reset_at > 1000000000000`,
 		`UPDATE usage_events SET secondary_reset_at = CAST(secondary_reset_at / 1000 AS INTEGER) WHERE secondary_reset_at > 1000000000000`,
-		`UPDATE autoban_bans SET reset_at = CAST(reset_at / 1000 AS INTEGER) WHERE reset_at > 1000000000000`,
-		`UPDATE autoban_bans SET primary_reset_at = CAST(primary_reset_at / 1000 AS INTEGER) WHERE primary_reset_at > 1000000000000`,
-		`UPDATE autoban_bans SET secondary_reset_at = CAST(secondary_reset_at / 1000 AS INTEGER) WHERE secondary_reset_at > 1000000000000`,
 		`UPDATE quota_trigger_runs SET primary_reset_at = CAST(primary_reset_at / 1000 AS INTEGER) WHERE primary_reset_at > 1000000000000`,
 		`UPDATE quota_trigger_runs SET secondary_reset_at = CAST(secondary_reset_at / 1000 AS INTEGER) WHERE secondary_reset_at > 1000000000000`,
 	}
@@ -2409,244 +2173,6 @@ func ensureUsageEventColumns(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-func ensureAutobanBanColumns(ctx context.Context, db *sql.DB) error {
-	columns := []struct {
-		name string
-		def  string
-	}{
-		{"auth_file", "TEXT NOT NULL DEFAULT ''"},
-		{"auth_file_mtime", "INTEGER NOT NULL DEFAULT 0"},
-		{"released_at", "INTEGER NOT NULL DEFAULT 0"},
-		{"release_reason", "TEXT NOT NULL DEFAULT ''"},
-	}
-	existing := map[string]bool{}
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(autoban_bans)`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var cid int
-		var name, typ string
-		var notNull int
-		var defaultValue any
-		var pk int
-		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk); err != nil {
-			return err
-		}
-		existing[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	for _, column := range columns {
-		if existing[column.name] {
-			continue
-		}
-		if _, err := db.ExecContext(ctx, `ALTER TABLE autoban_bans ADD COLUMN `+column.name+` `+column.def); err != nil {
-			return err
-		}
-	}
-	_, err = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_autoban_bans_auth_file ON autoban_bans(auth_file, active)`)
-	return err
-}
-
-type autobanIdentityMergeRow struct {
-	AuthID               string
-	AuthIndex            string
-	Source               string
-	Provider             string
-	Window               string
-	Reason               string
-	BannedAt             int64
-	ResetAt              int64
-	LastStatusCode       int
-	PrimaryUsedPercent   sql.NullFloat64
-	PrimaryResetAt       sql.NullInt64
-	SecondaryUsedPercent sql.NullFloat64
-	SecondaryResetAt     sql.NullInt64
-	AuthFile             string
-	AuthFileMTime        int64
-}
-
-func mergeAutobanIdentityDuplicates(ctx context.Context, db *sql.DB) error {
-	rows, err := db.QueryContext(ctx, `
-SELECT auth_id, auth_index, source, provider, window, reason, banned_at, reset_at,
-last_status_code, primary_used_percent, primary_reset_at, secondary_used_percent,
-secondary_reset_at, auth_file, auth_file_mtime
-FROM autoban_bans
-WHERE active=1`)
-	if err != nil {
-		return err
-	}
-	groups := make(map[string][]autobanIdentityMergeRow)
-	for rows.Next() {
-		var row autobanIdentityMergeRow
-		if err := rows.Scan(
-			&row.AuthID, &row.AuthIndex, &row.Source, &row.Provider, &row.Window, &row.Reason,
-			&row.BannedAt, &row.ResetAt, &row.LastStatusCode, &row.PrimaryUsedPercent,
-			&row.PrimaryResetAt, &row.SecondaryUsedPercent, &row.SecondaryResetAt,
-			&row.AuthFile, &row.AuthFileMTime,
-		); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		key := normalizeAccountAlias(canonicalAutobanAuthID(usageRecord{
-			AuthID: row.AuthID, AuthIndex: row.AuthIndex, Source: row.Source, AuthFile: row.AuthFile,
-		}, row.AuthFile))
-		if key != "" {
-			groups[key] = append(groups[key], row)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for canonicalID, group := range groups {
-		if len(group) < 2 {
-			continue
-		}
-		winner := group[0]
-		for _, row := range group[1:] {
-			if row.BannedAt > winner.BannedAt || (row.BannedAt == winner.BannedAt && row.ResetAt > winner.ResetAt) {
-				winner = row
-			}
-		}
-		for _, row := range group {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM autoban_bans WHERE auth_id=?`, row.AuthID); err != nil {
-				return err
-			}
-		}
-		authFile := firstNonEmptyString(fileNameIfJSON(winner.AuthFile), fileNameIfJSON(canonicalID))
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO autoban_bans (
-  auth_id, auth_index, source, provider, window, reason, banned_at, reset_at, active,
-  last_status_code, primary_used_percent, primary_reset_at, secondary_used_percent, secondary_reset_at,
-  auth_file, auth_file_mtime, released_at, release_reason
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0, '')`,
-			canonicalID, winner.AuthIndex, winner.Source, winner.Provider, winner.Window, winner.Reason,
-			winner.BannedAt, winner.ResetAt, winner.LastStatusCode,
-			nullFloatPtr(winner.PrimaryUsedPercent), nullIntPtr(winner.PrimaryResetAt),
-			nullFloatPtr(winner.SecondaryUsedPercent), nullIntPtr(winner.SecondaryResetAt),
-			authFile, winner.AuthFileMTime,
-		); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-type quotaTriggerManager struct {
-	mu     sync.Mutex
-	cfg    pluginConfig
-	cancel context.CancelFunc
-	state  quotaTriggerState
-}
-
-func (m *quotaTriggerManager) configure(cfg pluginConfig) {
-	m.mu.Lock()
-	if m.cancel != nil {
-		m.cancel()
-		m.cancel = nil
-	}
-	m.cfg = cfg
-	m.state.Enabled = cfg.QuotaTriggerEnabled
-	m.state.Running = false
-	m.state.Mode = cfg.QuotaTriggerMode
-	m.state.IntervalMinutes = cfg.QuotaTriggerIntervalMinutes
-	m.state.MaxConcurrency = cfg.QuotaTriggerMaxConcurrency
-	m.state.TimeoutSeconds = cfg.QuotaTriggerTimeoutSeconds
-	m.state.MinAccountCooldownMinutes = cfg.QuotaTriggerMinAccountCooldownMinutes
-	if !cfg.QuotaTriggerEnabled {
-		m.mu.Unlock()
-		return
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	m.cancel = cancel
-	m.state.Running = true
-	m.mu.Unlock()
-	go m.loop(ctx, cfg)
-}
-
-func (m *quotaTriggerManager) stop() {
-	m.mu.Lock()
-	if m.cancel != nil {
-		m.cancel()
-		m.cancel = nil
-	}
-	m.state.Running = false
-	m.mu.Unlock()
-}
-
-func (m *quotaTriggerManager) status() quotaTriggerState {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.state
-}
-
-func (m *quotaTriggerManager) loop(ctx context.Context, cfg pluginConfig) {
-	interval := time.Duration(cfg.QuotaTriggerIntervalMinutes) * time.Minute
-	for {
-		m.runRound(ctx, cfg)
-		timer := time.NewTimer(interval)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
-			m.mu.Lock()
-			if m.cancel != nil {
-				m.state.Running = false
-			}
-			m.mu.Unlock()
-			return
-		case <-timer.C:
-		}
-	}
-}
-
-func (m *quotaTriggerManager) runRound(ctx context.Context, cfg pluginConfig) {
-	started := time.Now()
-	m.mu.Lock()
-	m.state.LastRunStartedAt = started.Format(time.RFC3339)
-	m.state.LastError = ""
-	m.mu.Unlock()
-
-	if !tryAcquireQuotaProbeGate() {
-		m.mu.Lock()
-		m.state.LastRunAt = time.Now().Format(time.RFC3339)
-		m.state.LastError = "one-shot quota activation is running"
-		m.mu.Unlock()
-		return
-	}
-	defer releaseQuotaProbeGate()
-
-	success, failed, skipped, candidates, err := globalStore.runQuotaTriggerRound(ctx, cfg)
-
-	m.mu.Lock()
-	m.state.LastRunAt = time.Now().Format(time.RFC3339)
-	m.state.LastSuccess = success
-	m.state.LastFailed = failed
-	m.state.LastSkipped = skipped
-	m.state.LastCandidates = candidates
-	if err != nil && !errors.Is(err, context.Canceled) {
-		m.state.LastError = sanitizeTriggerError(err)
-	}
-	m.mu.Unlock()
-}
-
 func (s *store) recordUsage(ctx context.Context, rec usageRecord) error {
 	_, err := withSQLiteAutoRepair(ctx, s, "record usage", func() (struct{}, error) {
 		return struct{}{}, s.recordUsageOnce(ctx, rec)
@@ -2744,12 +2270,10 @@ func (s *store) recordUsageOnce(ctx context.Context, rec usageRecord) error {
 		globalModelPriceUpdater.schedule(true)
 	}
 	for _, effect := range []error{
-		releaseProtectionReservation(ctx, db, rec),
 		recordXAIStateIfNeeded(ctx, db, rec, status),
 		recordInvalidAuthIfNeeded(ctx, db, rec, status),
 		recordRepeatedForbiddenIfNeeded(ctx, db, rec, status),
 		clearRecoveredAuthStateIfNeeded(ctx, db, rec, status),
-		recordAutobanIfNeeded(ctx, db, rec, status, primaryPct, primaryReset, secondaryPct, secondaryReset),
 	} {
 		if effect != nil {
 			s.ingestion.effectFailures.Add(1)
@@ -2950,28 +2474,7 @@ func clearRecoveredAuthStateIfNeeded(ctx context.Context, db *sql.DB, rec usageR
 	if rec.Failed || !successfulStatusCode(status) || !strings.EqualFold(trim(rec.Provider), "codex") || isCodexAPIKeyUsageRecord(rec) {
 		return nil
 	}
-	if err := clearRecoveredInvalidAuthForRecord(ctx, db, rec); err != nil {
-		return err
-	}
-	aliases, strict := recoveryMatchAliasesForRecord(rec)
-	columns := []string{"auth_id", "auth_index", "source"}
-	if strict {
-		columns = []string{"auth_id", "auth_index", "auth_file"}
-	}
-	condition, args := sqlLowerInCondition(columns, aliases)
-	if condition == "" {
-		return nil
-	}
-	at := usageEventSecond(rec)
-	result, err := db.ExecContext(ctx, `UPDATE autoban_bans
-SET active=0, released_at=?, release_reason='successful request'
-WHERE active=1 AND banned_at<=? AND `+condition, append([]any{at, at}, args...)...)
-	if err == nil {
-		if n, _ := result.RowsAffected(); n > 0 {
-			globalSchedulerState.invalidate()
-		}
-	}
-	return err
+	return clearRecoveredInvalidAuthForRecord(ctx, db, rec)
 }
 
 func clearRecoveredInvalidAuthForRecord(ctx context.Context, db *sql.DB, rec usageRecord) error {
@@ -3036,76 +2539,6 @@ func codexAuthRecordLooksFileBacked(rec usageRecord) bool {
 		return true
 	}
 	return fileBackedAuthState(rec.AuthID, rec.AuthIndex, rec.Source)
-}
-
-func recordAutobanIfNeeded(ctx context.Context, db *sql.DB, rec usageRecord, status int, primaryPct *float64, primaryReset *int64, secondaryPct *float64, secondaryReset *int64) error {
-	if !strings.EqualFold(trim(rec.Provider), "codex") {
-		return nil
-	}
-	if !rec.Failed || status != http.StatusTooManyRequests {
-		return nil
-	}
-	// A codex-api-key request belongs to the external provider endpoint view.
-	// Never turn that endpoint (or its raw key) into an OAuth account autoban.
-	if isCodexAPIKeyUsageRecord(rec) {
-		return nil
-	}
-	authFile, authFileMTime := authFileStateForRecord(rec)
-	// Prefer the identity explicitly supplied by the usage source. A resolved
-	// filesystem match alone must not rewrite legacy/runtime-only probe IDs;
-	// quota-trigger records carry AuthFile explicitly and therefore still use
-	// the stable file identity.
-	authID := canonicalAutobanAuthID(rec, rec.AuthFile)
-	if authID == "" {
-		authID = invalidAuthIDForRecord(rec, authFile)
-	}
-	if authID == "" {
-		return nil
-	}
-	now := time.Now().Unix()
-	normalizeInt64Ptr(primaryReset)
-	normalizeInt64Ptr(secondaryReset)
-	resetAt, window, reason := classifyCodexBan(rec.ResponseHeaders, primaryPct, primaryReset, secondaryPct, secondaryReset, now)
-	bannedAt := usageEventSecond(rec)
-	globalSchedulerState.beginRestrictionWrite("codex")
-	_, err := db.ExecContext(ctx, `
-INSERT INTO autoban_bans (
-  auth_id, auth_index, source, provider, window, reason, banned_at, reset_at, active,
-  last_status_code, primary_used_percent, primary_reset_at, secondary_used_percent, secondary_reset_at,
-  auth_file, auth_file_mtime, released_at, release_reason
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0, '')
-ON CONFLICT(auth_id) DO UPDATE SET
-  auth_index=excluded.auth_index,
-  source=excluded.source,
-  provider=excluded.provider,
-  banned_at=MAX(autoban_bans.banned_at, excluded.banned_at),
-  active=1,
-  last_status_code=excluded.last_status_code,
-  -- Keep the deadline and its evidence together. A real reset may replace an estimate.
-  (window, reason, reset_at, primary_used_percent, primary_reset_at, secondary_used_percent, secondary_reset_at) = (
-    SELECT autoban_bans.window, autoban_bans.reason, autoban_bans.reset_at, autoban_bans.primary_used_percent,
-           autoban_bans.primary_reset_at, autoban_bans.secondary_used_percent, autoban_bans.secondary_reset_at
-    WHERE autoban_bans.active=1 AND autoban_bans.reset_at > excluded.reset_at
-      AND (autoban_bans.reason<>? OR excluded.reason=?)
-    UNION ALL
-    SELECT excluded.window, excluded.reason, excluded.reset_at, excluded.primary_used_percent,
-           excluded.primary_reset_at, excluded.secondary_used_percent, excluded.secondary_reset_at
-    LIMIT 1
-  ),
-  auth_file=excluded.auth_file,
-  auth_file_mtime=excluded.auth_file_mtime,
-  released_at=0,
-  release_reason=''
-WHERE autoban_bans.active=1 OR excluded.banned_at > autoban_bans.released_at`,
-		trim(authID), trim(rec.AuthIndex), trim(rec.Source), trim(rec.Provider), window, reason, bannedAt, resetAt, status,
-		primaryPct, primaryReset, secondaryPct, secondaryReset, authFile, authFileMTime,
-		unknownQuotaDeadline, unknownQuotaDeadline,
-	)
-	globalSchedulerState.finishRestrictionWrite("codex")
-	if err != nil {
-		return err
-	}
-	return nil
 }
 
 func isCodexAPIKeyUsageRecord(rec usageRecord) bool {
@@ -3208,50 +2641,6 @@ func isCodexAPIKeyIdentity(value string) bool {
 	return strings.HasPrefix(value, "sk-") || strings.HasPrefix(value, "codex:apikey:") || strings.HasPrefix(value, "codex-api-key:")
 }
 
-func isCodexAPIKeyAutoban(row autobanRow) bool {
-	return isCodexAPIKeyUsageRecord(usageRecord{
-		Provider:  row.Provider,
-		AuthID:    row.AuthID,
-		AuthIndex: row.AuthIndex,
-		Source:    row.Source,
-		AuthFile:  row.AuthFile,
-	})
-}
-
-func cleanupExternalCodexAutobans(ctx context.Context, db *sql.DB) error {
-	rows, err := db.QueryContext(ctx, `SELECT auth_id, auth_index, source, provider, auth_file FROM autoban_bans WHERE active=1`)
-	if err != nil {
-		return err
-	}
-	var ids []string
-	for rows.Next() {
-		var row autobanRow
-		if err := rows.Scan(&row.AuthID, &row.AuthIndex, &row.Source, &row.Provider, &row.AuthFile); err != nil {
-			rows.Close()
-			return err
-		}
-		if !isCodexAPIKeyAutoban(row) {
-			continue
-		}
-		if strings.TrimSpace(row.AuthID) != "" {
-			ids = append(ids, row.AuthID)
-		}
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if len(ids) == 0 {
-		return rows.Err()
-	}
-	now := time.Now().Unix()
-	for _, authID := range ids {
-		if _, err := db.ExecContext(ctx, `UPDATE autoban_bans SET active=0, released_at=?, release_reason=? WHERE active=1 AND auth_id=?`, now, "external Codex API key is not an account", authID); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func cleanupExternalCodexInvalidAuths(ctx context.Context, db *sql.DB) error {
 	rows, err := db.QueryContext(ctx, `SELECT auth_id, auth_index, source, provider FROM invalid_auths WHERE active=1`)
 	if err != nil {
@@ -3283,412 +2672,11 @@ func cleanupExternalCodexInvalidAuths(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-type autobanReleaseRequest struct {
-	Scope string               `json:"scope"`
-	Items []autobanReleaseItem `json:"items"`
-}
-
-type autobanReleaseItem struct {
-	AuthID    string `json:"auth_id"`
-	AuthIndex string `json:"auth_index"`
-	Source    string `json:"source"`
-	AuthFile  string `json:"auth_file"`
-}
-
-type autobanReleaseResult struct {
-	Released int                    `json:"released"`
-	Skipped  int                    `json:"skipped"`
-	NotFound int                    `json:"not_found"`
-	Items    []autobanReleaseDetail `json:"items,omitempty"`
-}
-
-type autobanReleaseDetail struct {
-	AuthID    string `json:"auth_id,omitempty"`
-	AuthIndex string `json:"auth_index,omitempty"`
-	Source    string `json:"source,omitempty"`
-	AuthFile  string `json:"auth_file,omitempty"`
-	Status    string `json:"status"`
-	Reason    string `json:"reason,omitempty"`
-}
-
-func releaseAutobans(ctx context.Context, db *sql.DB, req autobanReleaseRequest) (autobanReleaseResult, error) {
-	scope := strings.ToLower(strings.TrimSpace(req.Scope))
-	if scope == "" {
-		scope = "selected"
-	}
-	now := time.Now().Unix()
-	switch scope {
-	case "all429":
-		return releaseAll429Autobans(ctx, db, now)
-	case "selected":
-		return releaseSelectedAutobans(ctx, db, req.Items, now)
-	default:
-		return autobanReleaseResult{}, fmt.Errorf("unsupported release scope %q", req.Scope)
-	}
-}
-
-func releaseAll429Autobans(ctx context.Context, db *sql.DB, now int64) (autobanReleaseResult, error) {
-	rows, err := queryActiveAutobanReleaseRows(ctx, db)
-	if err != nil {
-		return autobanReleaseResult{}, err
-	}
-	var result autobanReleaseResult
-	for _, row := range rows {
-		detail := autobanReleaseDetail{
-			AuthID:    row.AuthID,
-			AuthIndex: row.AuthIndex,
-			Source:    row.Source,
-			AuthFile:  row.AuthFile,
-		}
-		if !isReleasable429Autoban(row) {
-			result.Skipped++
-			detail.Status = "skipped"
-			detail.Reason = "not_429"
-			result.Items = append(result.Items, detail)
-			continue
-		}
-		ok, err := markAutobanReleased(ctx, db, row.AuthID, now)
-		if err != nil {
-			return result, err
-		}
-		if ok {
-			result.Released++
-			detail.Status = "released"
-		} else {
-			result.NotFound++
-			detail.Status = "not_found"
-		}
-		result.Items = append(result.Items, detail)
-	}
-	return result, nil
-}
-
-func releaseSelectedAutobans(ctx context.Context, db *sql.DB, items []autobanReleaseItem, now int64) (autobanReleaseResult, error) {
-	rows, err := queryActiveAutobanReleaseRows(ctx, db)
-	if err != nil {
-		return autobanReleaseResult{}, err
-	}
-	var result autobanReleaseResult
-	released := make(map[string]bool, len(items))
-	for _, item := range items {
-		detail := autobanReleaseDetail{
-			AuthID:    strings.TrimSpace(item.AuthID),
-			AuthIndex: strings.TrimSpace(item.AuthIndex),
-			Source:    strings.TrimSpace(item.Source),
-			AuthFile:  strings.TrimSpace(item.AuthFile),
-		}
-		match := -1
-		for i, row := range rows {
-			if released[row.AuthID] {
-				continue
-			}
-			if autobanReleaseItemMatchesRow(item, row) {
-				match = i
-				break
-			}
-		}
-		if match < 0 {
-			result.NotFound++
-			detail.Status = "not_found"
-			result.Items = append(result.Items, detail)
-			continue
-		}
-		row := rows[match]
-		detail.AuthID = row.AuthID
-		detail.AuthIndex = row.AuthIndex
-		detail.Source = row.Source
-		detail.AuthFile = row.AuthFile
-		if !isReleasable429Autoban(row) {
-			result.Skipped++
-			detail.Status = "skipped"
-			detail.Reason = "not_429"
-			result.Items = append(result.Items, detail)
-			continue
-		}
-		ok, err := markAutobanReleased(ctx, db, row.AuthID, now)
-		if err != nil {
-			return result, err
-		}
-		if ok {
-			released[row.AuthID] = true
-			result.Released++
-			detail.Status = "released"
-		} else {
-			result.NotFound++
-			detail.Status = "not_found"
-		}
-		result.Items = append(result.Items, detail)
-	}
-	return result, nil
-}
-
-func queryActiveAutobanReleaseRows(ctx context.Context, db *sql.DB) ([]autobanRow, error) {
-	if err := normalizeStoredResetColumns(ctx, db); err != nil {
-		return nil, err
-	}
-	rows, err := db.QueryContext(ctx, `
-SELECT auth_id, auth_index, source, provider, window, reason, banned_at, reset_at, active, last_status_code,
-primary_used_percent, primary_reset_at, secondary_used_percent, secondary_reset_at, auth_file, auth_file_mtime
-FROM autoban_bans
-WHERE active=1`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []autobanRow
-	for rows.Next() {
-		var row autobanRow
-		var active int
-		var pp, sp sql.NullFloat64
-		var pr, sr sql.NullInt64
-		if err := rows.Scan(
-			&row.AuthID, &row.AuthIndex, &row.Source, &row.Provider, &row.Window, &row.Reason,
-			&row.BannedAt, &row.ResetAt, &active, &row.LastStatusCode, &pp, &pr, &sp, &sr, &row.AuthFile, &row.AuthFileMTime,
-		); err != nil {
-			return nil, err
-		}
-		row.Active = active != 0
-		if isCodexAPIKeyAutoban(row) {
-			continue
-		}
-		for _, value := range []string{row.AuthID, row.AuthIndex, row.Source} {
-			if file := fileNameIfJSON(value); file != "" {
-				row.AuthFile = file
-				break
-			}
-		}
-		if pp.Valid {
-			row.PrimaryUsedPercent = &pp.Float64
-		}
-		if pr.Valid {
-			row.PrimaryResetAt = &pr.Int64
-		}
-		if sp.Valid {
-			row.SecondaryUsedPercent = &sp.Float64
-		}
-		if sr.Valid {
-			row.SecondaryResetAt = &sr.Int64
-		}
-		out = append(out, row)
-	}
-	return out, rows.Err()
-}
-
-func isReleasable429Autoban(row autobanRow) bool {
-	window := strings.ToLower(strings.TrimSpace(row.Window))
-	status := row.LastStatusCode
-	if status == http.StatusUnauthorized || status == http.StatusPaymentRequired || status == http.StatusForbidden {
-		return false
-	}
-	switch window {
-	case "401", "402", "403":
-		return false
-	}
-	if status == http.StatusTooManyRequests {
-		return true
-	}
-	switch window {
-	case "429", "5h", "primary", "7d", "week", "secondary":
-		return true
-	}
-	// The quota API may report a monthly or otherwise custom window. These
-	// labels are intentionally not mapped back to a fixed 5h/7d bucket.
-	if window == "month" || window == "rate_limit" || window == "window" || window == "unknown" {
-		return true
-	}
-	return strings.HasSuffix(window, "s") || strings.HasSuffix(window, "m") || strings.HasSuffix(window, "h") || strings.HasSuffix(window, "d")
-}
-
-func autobanReleaseItemMatchesRow(item autobanReleaseItem, row autobanRow) bool {
-	itemAliases := authStateMatchAliases(item.AuthID, item.AuthIndex, item.Source, item.AuthFile)
-	rowAliases := authStateMatchAliases(row.AuthID, row.AuthIndex, row.Source, row.AuthFile)
-	if strict := strictAuthStateAliasesForValues(item.AuthID, item.AuthIndex, item.Source, item.AuthFile); len(strict) > 0 {
-		itemAliases = strict
-	}
-	if strict := strictAuthStateAliasesForValues(row.AuthID, row.AuthIndex, row.Source, row.AuthFile); len(strict) > 0 {
-		rowAliases = strict
-	}
-	if len(itemAliases) == 0 || len(rowAliases) == 0 {
-		return false
-	}
-	for _, left := range itemAliases {
-		for _, right := range rowAliases {
-			if left != "" && left == right {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func markAutobanReleased(ctx context.Context, db *sql.DB, authID string, now int64) (bool, error) {
-	res, err := db.ExecContext(ctx, `
-UPDATE autoban_bans
-SET active=0, released_at=?, release_reason='manual'
-WHERE active=1 AND auth_id=?`, now, strings.TrimSpace(authID))
-	if err != nil {
-		return false, err
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	if affected > 0 {
-		globalSchedulerState.invalidate()
-	}
-	return affected > 0, nil
-}
-
-func (s *store) runQuotaTriggerRound(ctx context.Context, cfg pluginConfig) (int, int, int, int, error) {
-	db, _, err := s.open(ctx)
-	if err != nil {
-		return 0, 0, 0, 0, err
-	}
-	if err := clearReplacedInvalidAuths(ctx, db); err != nil {
-		return 0, 0, 0, 0, err
-	}
-	if err := clearReplacedAutobans(ctx, db); err != nil {
-		return 0, 0, 0, 0, err
-	}
-	configuredAccounts := readConfiguredAuthAccounts()
-	if err := clearMissingConfiguredAuthState(ctx, db, configuredAccounts, globalCodexAuthSource.authoritative()); err != nil {
-		return 0, 0, 0, 0, err
-	}
-	now := time.Now().Unix()
-	if err := expireAutobans(ctx, db, now); err != nil {
-		return 0, 0, 0, 0, err
-	}
-	candidates, skipped, err := selectQuotaTriggerCandidates(ctx, db, cfg)
-	if err != nil {
-		return 0, 0, skipped, 0, err
-	}
-	if len(candidates) == 0 {
-		return 0, 0, skipped, 0, nil
-	}
-	sem := make(chan struct{}, cfg.QuotaTriggerMaxConcurrency)
-	results := make(chan quotaTriggerRun, len(candidates))
-	var wg sync.WaitGroup
-	for _, account := range candidates {
-		select {
-		case <-ctx.Done():
-			return 0, 0, skipped, len(candidates), ctx.Err()
-		default:
-		}
-		wg.Add(1)
-		go func(account triggerAuthAccount) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				results <- quotaTriggerRunFromAccount(account, cfg.QuotaTriggerMode, "failed", 0, ctx.Err().Error())
-				return
-			}
-			results <- executeQuotaTrigger(ctx, db, account, cfg)
-		}(account)
-	}
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-
-	success := 0
-	failed := 0
-	for run := range results {
-		if err := recordQuotaTriggerRun(ctx, db, run); err != nil {
-			failed++
-			continue
-		}
-		if err := applyQuotaTriggerAccountState(ctx, db, run); err != nil {
-			failed++
-			continue
-		}
-		if run.Status == "success" {
-			success++
-		} else if run.Status == "skipped" {
-			skipped++
-		} else {
-			failed++
-		}
-	}
-	_ = reconcileAutobansWithQuotaSnapshots(ctx, db, time.Now().Unix())
-	return success, failed, skipped, len(candidates), nil
-}
-
-func selectQuotaTriggerCandidates(ctx context.Context, db *sql.DB, cfg pluginConfig) ([]triggerAuthAccount, int, error) {
-	accounts := readTriggerAuthAccounts()
-	if len(accounts) == 0 {
-		return nil, 0, nil
-	}
-	invalids, err := queryActiveInvalidAuths(ctx, db)
-	if err != nil {
-		return nil, 0, err
-	}
-	bans, err := queryActiveAutobans(ctx, db, time.Now().Unix())
-	if err != nil {
-		return nil, 0, err
-	}
-	effectiveBans := mergeEffectiveAutobans(bans, invalids)
-	externalAlerts, err := queryExternalUseAlerts(ctx, db, time.Now().Add(-24*time.Hour).Unix())
-	if err != nil {
-		return nil, 0, err
-	}
-	cooldown := time.Duration(cfg.QuotaTriggerMinAccountCooldownMinutes) * time.Minute
-	skipped := 0
-	out := make([]triggerAuthAccount, 0, len(accounts))
-	for _, account := range accounts {
-		if account.Disabled || account.Expired || !strings.EqualFold(firstNonEmptyString(account.Provider, "codex"), "codex") {
-			skipped++
-			continue
-		}
-		if account.AccessToken == "" {
-			skipped++
-			continue
-		}
-		isBanned := configuredMatchesAutoban(account.configuredAccount, effectiveBans)
-		isInvalid := configuredMatchesInvalidAuth(account.configuredAccount, invalids)
-		if configuredMatchesExternalAlert(account.configuredAccount, externalAlerts) {
-			skipped++
-			continue
-		}
-		// Do not probe accounts that are already known to be unavailable. A 429 is
-		// queried again only after expireAutobans deactivates it at reset_at; 401,
-		// 402, and 403 remain out until their authentication/workspace state is
-		// explicitly cleared or replaced.
-		if isBanned || isInvalid {
-			skipped++
-			continue
-		}
-		row := accountRow{AuthIndex: account.AuthIndex, AuthID: account.AuthID, Source: account.Source, AuthFile: account.AuthFile, Email: account.Email, Name: account.Name}
-		primary := queryLatestAccountWindowQuota(ctx, db, row, 0, "primary")
-		secondary := queryLatestAccountWindowQuota(ctx, db, row, 0, "secondary")
-		if quotaWindowFull(primary.Percent, primary.ResetAt) || quotaWindowFull(secondary.Percent, secondary.ResetAt) {
-			skipped++
-			continue
-		}
-		if last, ok := latestQuotaTriggerFinishedAt(ctx, db, account.configuredAccount); ok && time.Since(time.Unix(last, 0)) < cooldown {
-			skipped++
-			continue
-		}
-		out = append(out, account)
-	}
-	return out, skipped, nil
-}
-
-func executeQuotaTrigger(ctx context.Context, db *sql.DB, account triggerAuthAccount, cfg pluginConfig) quotaTriggerRun {
-	if cfg.QuotaTriggerMode == "quota" {
-		run := executeQuotaProbeRequest(ctx, db, account, cfg)
-		run.Mode = "quota"
-		return run
-	}
-	return executeQuotaProbeRequest(ctx, db, account, cfg)
-}
-
 func executeQuotaProbeRequest(ctx context.Context, _ *sql.DB, account triggerAuthAccount, cfg pluginConfig) quotaTriggerRun {
-	run := quotaTriggerRunFromAccount(account, cfg.QuotaTriggerMode, "failed", 0, "")
+	run := quotaTriggerRunFromAccount(account, "manual", "failed", 0, "")
 	started := time.Now()
 	run.StartedAt = started.Unix()
-	timeout := time.Duration(cfg.QuotaTriggerTimeoutSeconds) * time.Second
+	timeout := time.Duration(cfg.QuotaActivationTimeoutSeconds) * time.Second
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -3840,10 +2828,10 @@ func doQuotaTriggerHTTPRequest(ctx context.Context, method, targetURL string, he
 }
 
 func executeQuotaUsageRequest(ctx context.Context, _ *sql.DB, account triggerAuthAccount, cfg pluginConfig) quotaTriggerRun {
-	run := quotaTriggerRunFromAccount(account, cfg.QuotaTriggerMode, "failed", 0, "")
+	run := quotaTriggerRunFromAccount(account, "manual", "failed", 0, "")
 	started := time.Now()
 	run.StartedAt = started.Unix()
-	timeout := time.Duration(cfg.QuotaTriggerTimeoutSeconds) * time.Second
+	timeout := time.Duration(cfg.QuotaActivationTimeoutSeconds) * time.Second
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -3980,8 +2968,6 @@ func applyQuotaTriggerAccountState(ctx context.Context, db *sql.DB, run quotaTri
 		return recordInvalidAuthIfNeeded(ctx, db, rec, run.HTTPStatus)
 	case http.StatusForbidden:
 		return recordRepeatedForbiddenIfNeeded(ctx, db, rec, run.HTTPStatus)
-	case http.StatusTooManyRequests:
-		return recordAutobanIfNeeded(ctx, db, rec, run.HTTPStatus, run.PrimaryUsedPercent, run.PrimaryResetAt, run.SecondaryUsedPercent, run.SecondaryResetAt)
 	default:
 		return nil
 	}
@@ -4015,38 +3001,6 @@ func configuredMatchesInvalidAuth(cfg configuredAccount, invalids []invalidAuthR
 	return false
 }
 
-func configuredMatchesAutoban(cfg configuredAccount, bans []autobanRow) bool {
-	for _, ban := range bans {
-		leftAliases := configuredAliases(cfg)
-		rightAliases := normalizeAccountAliases(ban.AuthID, ban.AuthIndex, ban.Source, ban.AuthFile)
-		if strict := strictAuthStateAliasesForValues(ban.AuthID, ban.AuthIndex, ban.Source, ban.AuthFile); len(strict) > 0 {
-			leftAliases = normalizeAccountAliases(cfg.AuthFile, cfg.AuthIndex, cfg.ChatGPTAccountID)
-			rightAliases = strict
-		}
-		for _, left := range leftAliases {
-			for _, right := range rightAliases {
-				if left != "" && left == right {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func configuredMatchesExternalAlert(cfg configuredAccount, alerts []externalUseAlert) bool {
-	for _, alert := range alerts {
-		for _, left := range configuredAliases(cfg) {
-			for _, right := range normalizeAccountAliases(alert.AuthID, alert.AuthIndex, alert.Source) {
-				if left != "" && left == right {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
 func quotaWindowFull(percent sql.NullFloat64, reset sql.NullInt64) bool {
 	if !percent.Valid || percent.Float64 < 100 {
 		return false
@@ -4062,25 +3016,6 @@ func quotaWindowObserved(percent sql.NullFloat64, reset sql.NullInt64) bool {
 		return true
 	}
 	return reset.Valid && normalizeUnixSeconds(reset.Int64) > 0
-}
-
-func latestQuotaTriggerFinishedAt(ctx context.Context, db *sql.DB, cfg configuredAccount) (int64, bool) {
-	aliases := configuredAliases(cfg)
-	var latest int64
-	for _, alias := range aliases {
-		if alias == "" {
-			continue
-		}
-		var value sql.NullInt64
-		_ = db.QueryRowContext(ctx, `
-SELECT MAX(finished_at)
-FROM quota_trigger_runs
-WHERE lower(auth_id)=? OR lower(auth_index)=? OR lower(source)=? OR lower(auth_file)=?`, alias, alias, alias, alias).Scan(&value)
-		if value.Valid && value.Int64 > latest {
-			latest = value.Int64
-		}
-	}
-	return latest, latest > 0
 }
 
 func codexQuotaURL() string {
@@ -4468,70 +3403,6 @@ func sanitizeTriggerError(value any) string {
 	return text
 }
 
-const unknownQuotaDeadline = "fallback: quota window metadata unavailable"
-
-func classifyCodexBan(headers map[string][]string, primaryPct *float64, primaryReset *int64, secondaryPct *float64, secondaryReset *int64, now int64) (int64, string, string) {
-	normalizeInt64Ptr(primaryReset)
-	normalizeInt64Ptr(secondaryReset)
-	const threshold = 100.0
-	primaryFull := primaryPct != nil && *primaryPct >= threshold
-	secondaryFull := secondaryPct != nil && *secondaryPct >= threshold
-	primaryLabel := quotaWindowLabelForSeconds(headerQuotaWindowSeconds(headers, "primary"))
-	secondaryLabel := quotaWindowLabelForSeconds(headerQuotaWindowSeconds(headers, "secondary"))
-	if primaryFull && secondaryFull {
-		if primaryReset != nil && secondaryReset != nil && *primaryReset > 0 && *secondaryReset > 0 {
-			if *secondaryReset >= *primaryReset {
-				return *secondaryReset, secondaryLabel, "primary and secondary windows are full"
-			}
-			return *primaryReset, primaryLabel, "primary and secondary windows are full"
-		}
-		if secondaryReset != nil && *secondaryReset > 0 {
-			return *secondaryReset, secondaryLabel, "primary and secondary windows are full"
-		}
-		if primaryReset != nil && *primaryReset > 0 {
-			return *primaryReset, primaryLabel, "primary and secondary windows are full"
-		}
-	}
-	if secondaryFull && secondaryReset != nil && *secondaryReset > 0 {
-		return *secondaryReset, secondaryLabel, "secondary quota window is full"
-	}
-	if primaryFull && primaryReset != nil && *primaryReset > 0 {
-		return *primaryReset, primaryLabel, "primary quota window is full"
-	}
-	if primaryReset != nil && *primaryReset > 0 {
-		return *primaryReset, primaryLabel, "primary quota reset header present"
-	}
-	if secondaryReset != nil && *secondaryReset > 0 {
-		return *secondaryReset, secondaryLabel, "secondary quota reset header present"
-	}
-	if retryAfter := headerIntOrZero(headers, "retry-after"); retryAfter.Valid && retryAfter.Int64 > 0 {
-		return now + retryAfter.Int64, "rate_limit", "fallback: retry-after header"
-	}
-	// Keep an unclassified 429 suppressed for one normal probe interval. This
-	// is a cooldown, not a fabricated quota window; when the upstream provides
-	// reset metadata, the real reset time above remains authoritative.
-	return now + int64((10*time.Minute)/time.Second), "rate_limit", unknownQuotaDeadline
-}
-
-func headerIntOrZero(headers map[string][]string, key string) sql.NullInt64 {
-	value := headerInt(headers, key)
-	if value == nil {
-		return sql.NullInt64{}
-	}
-	return sql.NullInt64{Int64: *value, Valid: true}
-}
-
-func headerQuotaWindowSeconds(headers map[string][]string, prefix string) sql.NullInt64 {
-	if value := headerIntOrZero(headers, "x-codex-"+prefix+"-limit-window-seconds"); value.Valid && value.Int64 > 0 {
-		return value
-	}
-	minutes := headerIntOrZero(headers, "x-codex-"+prefix+"-window-minutes")
-	if !minutes.Valid || minutes.Int64 <= 0 || minutes.Int64 > math.MaxInt64/60 {
-		return sql.NullInt64{}
-	}
-	return sql.NullInt64{Int64: minutes.Int64 * 60, Valid: true}
-}
-
 func (s *store) pickAuth(ctx context.Context, req schedulerPickRequest) (schedulerPickResponse, error) {
 	return withSQLiteAutoRepair(ctx, s, "pick auth", func() (schedulerPickResponse, error) {
 		return s.pickAuthOnce(ctx, req)
@@ -4539,34 +3410,42 @@ func (s *store) pickAuth(ctx context.Context, req schedulerPickRequest) (schedul
 }
 
 func (s *store) pickAuthOnce(ctx context.Context, req schedulerPickRequest) (schedulerPickResponse, error) {
-	if isXAISchedulerRequest(req) {
-		if s == globalStore && !globalSchedulerState.needsDatabase("xai", false) {
-			return schedulerPickResponse{Handled: false}, nil
+	var result schedulerPickResponse
+	if req.includesProvider("xai") && (s != globalStore || globalSchedulerState.needsDatabase("xai")) {
+		var err error
+		result, err = s.pickXAIAuthOnce(ctx, req)
+		if err != nil || result.Handled {
+			return result, err
 		}
-		return s.pickXAIAuthOnce(ctx, req)
 	}
-	if !isCodexSchedulerRequest(req) {
-		return schedulerPickResponse{Handled: false}, nil
+	if !req.includesProvider("codex") {
+		return result, nil
+	}
+	codex, err := s.pickCodexAuthOnce(ctx, req)
+	if err != nil || codex.Handled {
+		return codex, err
+	}
+	result.ExcludeCandidates = append(result.ExcludeCandidates, codex.ExcludeCandidates...)
+	return result, nil
+}
+
+func (s *store) pickCodexAuthOnce(ctx context.Context, req schedulerPickRequest) (schedulerPickResponse, error) {
+	if s == globalStore && !globalSchedulerState.needsDatabase("codex") {
+		return schedulerPickResponse{}, nil
 	}
 	// codex-api-key candidates are external provider endpoints. Let CPA's
 	// builtin picker handle them; this plugin only schedules OAuth accounts.
 	managedCandidates := make([]schedulerAuthCandidate, 0, len(req.Candidates))
 	for _, candidate := range req.Candidates {
-		if !isCodexAPIKeySchedulerCandidate(candidate) {
+		if strings.EqualFold(candidate.Provider, "codex") && !isCodexAPIKeySchedulerCandidate(candidate) {
 			managedCandidates = append(managedCandidates, candidate)
 		}
 	}
 	if len(managedCandidates) == 0 {
 		return schedulerPickResponse{Handled: false}, nil
 	}
+	hasOtherCandidates := len(managedCandidates) < len(req.Candidates)
 	req.Candidates = managedCandidates
-	if len(req.Candidates) == 0 {
-		return schedulerPickResponse{Handled: false}, nil
-	}
-	protectionCfg := globalAccountProtection.config()
-	if s == globalStore && !globalSchedulerState.needsDatabase("codex", protectionCfg.AccountProtectionEnabled) {
-		return schedulerPickResponse{Handled: false}, nil
-	}
 	var stateGeneration uint64
 	if s == globalStore {
 		stateGeneration = globalSchedulerState.generation("codex")
@@ -4575,102 +3454,71 @@ func (s *store) pickAuthOnce(ctx context.Context, req schedulerPickRequest) (sch
 	if err != nil {
 		return schedulerPickResponse{Handled: false}, err
 	}
-	now := time.Now().Unix()
 	configuredAccounts := readConfiguredAuthAccounts()
 	if err := clearReplacedInvalidAuthsForConfigured(ctx, db, configuredAccounts); err != nil {
 		return schedulerPickResponse{Handled: false}, err
 	}
-	if err := clearReplacedAutobansForConfigured(ctx, db, configuredAccounts); err != nil {
-		return schedulerPickResponse{Handled: false}, err
-	}
 	if err := clearMissingConfiguredAuthState(ctx, db, configuredAccounts, globalCodexAuthSource.authoritative()); err != nil {
-		return schedulerPickResponse{Handled: false}, err
-	}
-	bans, err := queryActiveAutobans(ctx, db, now)
-	if err != nil {
 		return schedulerPickResponse{Handled: false}, err
 	}
 	invalids, err := queryActiveInvalidAuths(ctx, db)
 	if err != nil {
 		return schedulerPickResponse{Handled: false}, err
 	}
-	if len(bans) == 0 && len(invalids) == 0 && !protectionCfg.AccountProtectionEnabled {
+	if len(invalids) == 0 {
 		if s == globalStore {
 			globalSchedulerState.clearRestrictedIfGeneration("codex", stateGeneration)
 		}
 		return schedulerPickResponse{Handled: false}, nil
 	}
-	effectiveBans := mergeEffectiveAutobans(bans, invalids)
-	available, filtered, restrictionFilteredCandidates, matchedBanIndexes, matchedInvalidIndexes := filterCodexSchedulerCandidates(req.Candidates, bans, invalids)
-	recordSchedulerFilteringDiagnostics(bans, invalids, restrictionFilteredCandidates, matchedBanIndexes, matchedInvalidIndexes)
+	available, filtered, restrictionFilteredCandidates, matchedInvalidIndexes := filterCodexSchedulerCandidates(req.Candidates, invalids)
+	recordSchedulerFilteringDiagnostics(invalids, restrictionFilteredCandidates, matchedInvalidIndexes)
 	if filtered && len(available) == 0 {
 		globalCodexAuthSource.invalidate()
 		configuredAccounts = readConfiguredAuthAccounts()
 		if err := clearReplacedInvalidAuthsForConfigured(ctx, db, configuredAccounts); err != nil {
 			return schedulerPickResponse{Handled: false}, err
 		}
-		if err := clearReplacedAutobansForConfigured(ctx, db, configuredAccounts); err != nil {
-			return schedulerPickResponse{Handled: false}, err
-		}
 		if err := clearMissingConfiguredAuthState(ctx, db, configuredAccounts, globalCodexAuthSource.authoritative()); err != nil {
-			return schedulerPickResponse{Handled: false}, err
-		}
-		bans, err = queryActiveAutobans(ctx, db, now)
-		if err != nil {
 			return schedulerPickResponse{Handled: false}, err
 		}
 		invalids, err = queryActiveInvalidAuths(ctx, db)
 		if err != nil {
 			return schedulerPickResponse{Handled: false}, err
 		}
-		effectiveBans = mergeEffectiveAutobans(bans, invalids)
-		available, filtered, restrictionFilteredCandidates, matchedBanIndexes, matchedInvalidIndexes = filterCodexSchedulerCandidates(req.Candidates, bans, invalids)
-		recordSchedulerFilteringDiagnostics(bans, invalids, restrictionFilteredCandidates, matchedBanIndexes, matchedInvalidIndexes)
+		available, filtered, restrictionFilteredCandidates, matchedInvalidIndexes = filterCodexSchedulerCandidates(req.Candidates, invalids)
+		recordSchedulerFilteringDiagnostics(invalids, restrictionFilteredCandidates, matchedInvalidIndexes)
 	}
-	if !filtered && !protectionCfg.AccountProtectionEnabled {
+	if !filtered {
 		globalSchedulerDiagnostics.recordCandidatePool(len(req.Candidates), highestSchedulerCandidatePriority(req.Candidates), 0)
-		if len(bans) == 0 && len(invalids) == 0 && s == globalStore {
+		if len(invalids) == 0 && s == globalStore {
 			globalSchedulerState.clearRestrictedIfGeneration("codex", stateGeneration)
 		}
 		return schedulerPickResponse{Handled: false}, nil
 	}
 	missingHealthyAccounts := 0
 	if len(available) == 0 {
-		if protectionCfg.SchedulerSessionAffinityEnabled {
-			globalSchedulerAffinity.unbind(schedulerAffinityKey(req, "codex"))
+		if req.hostExclusions && hasOtherCandidates {
+			return delegateFiltered(req.Candidates, available), nil
 		}
 		if inventory, inventoryErr := readCodexHostAuthInventory(); inventoryErr == nil {
-			missingHealthyAccounts = countMissingHealthySchedulerAccounts(req.Candidates, inventory, bans, invalids)
+			missingHealthyAccounts = countMissingHealthySchedulerAccounts(req.Candidates, inventory, invalids)
 		}
 		globalSchedulerDiagnostics.recordCandidatePool(len(req.Candidates), highestSchedulerCandidatePriority(req.Candidates), missingHealthyAccounts)
-		return schedulerPickResponse{}, newNoAvailableCodexAuthError(effectiveBans, now, missingHealthyAccounts)
+		return schedulerPickResponse{}, newNoAvailableCodexAuthError(missingHealthyAccounts)
 	}
 	globalSchedulerDiagnostics.recordCandidatePool(len(req.Candidates), highestSchedulerCandidatePriority(req.Candidates), 0)
-	rotationKey := schedulerRotationKey(req, "codex")
-	affinityKey := ""
-	if protectionCfg.SchedulerSessionAffinityEnabled {
-		affinityKey = schedulerAffinityKey(req, "codex")
-	}
-	if protectionCfg.AccountProtectionEnabled {
-		selectionID, _ := req.Options.Metadata["selection_id"].(string)
-		chosen, err := s.pickProtectedAuth(ctx, db, available, protectionCfg, rotationKey, affinityKey, selectionID)
-		if err != nil {
-			return schedulerPickResponse{Handled: false}, err
-		}
-		return schedulerPickResponse{AuthID: chosen.ID, Handled: true}, nil
-	}
 	if req.hostExclusions {
 		return delegateFiltered(req.Candidates, available), nil
 	}
-	chosen := pickSchedulerCandidateWithStrategy(rotationKey, affinityKey, currentCPASchedulerStrategy(), available)
+	chosen := pickSchedulerCandidateByStrategy(schedulerRotationKey(req, "codex"), currentCPASchedulerStrategy(), available)
 	return schedulerPickResponse{AuthID: chosen.ID, Handled: true}, nil
 }
 
-func filterCodexSchedulerCandidates(candidates []schedulerAuthCandidate, bans []autobanRow, invalids []invalidAuthRow) ([]schedulerAuthCandidate, bool, int, map[int]bool, map[int]bool) {
+func filterCodexSchedulerCandidates(candidates []schedulerAuthCandidate, invalids []invalidAuthRow) ([]schedulerAuthCandidate, bool, int, map[int]bool) {
 	available := make([]schedulerAuthCandidate, 0, len(candidates))
 	filtered := false
 	restrictionFilteredCandidates := 0
-	matchedBanIndexes := map[int]bool{}
 	matchedInvalidIndexes := map[int]bool{}
 	invalidCandidateIndexes := map[int]bool{}
 	if len(invalids) > 0 {
@@ -4703,26 +3551,22 @@ func filterCodexSchedulerCandidates(candidates []schedulerAuthCandidate, bans []
 			available = append(available, candidate)
 			continue
 		}
-		banMatched, banIndexes := candidateMatchesActiveBanIndexes(candidate, bans)
-		for _, index := range banIndexes {
-			matchedBanIndexes[index] = true
-		}
-		if banMatched || invalidCandidateIndexes[candidateIndex] {
+		if invalidCandidateIndexes[candidateIndex] {
 			filtered = true
 			restrictionFilteredCandidates++
 			continue
 		}
 		available = append(available, candidate)
 	}
-	return available, filtered, restrictionFilteredCandidates, matchedBanIndexes, matchedInvalidIndexes
+	return available, filtered, restrictionFilteredCandidates, matchedInvalidIndexes
 }
 
-func recordSchedulerFilteringDiagnostics(bans []autobanRow, invalids []invalidAuthRow, filteredCandidates int, matchedBanIndexes map[int]bool, matchedInvalidIndexes map[int]bool) {
+func recordSchedulerFilteringDiagnostics(invalids []invalidAuthRow, filteredCandidates int, matchedInvalidIndexes map[int]bool) {
 	if filteredCandidates <= 0 {
 		return
 	}
-	activeRestrictions := len(bans) + len(invalids)
-	unmatchedRestrictions := activeRestrictions - len(matchedBanIndexes) - len(matchedInvalidIndexes)
+	activeRestrictions := len(invalids)
+	unmatchedRestrictions := activeRestrictions - len(matchedInvalidIndexes)
 	globalSchedulerDiagnostics.record(activeRestrictions, filteredCandidates, maxInt(0, unmatchedRestrictions))
 }
 
@@ -4775,24 +3619,17 @@ func (s *store) pickXAIAuthOnce(ctx context.Context, req schedulerPickRequest) (
 		}
 		return schedulerPickResponse{}, &schedulerRejectError{Code: "auth_unavailable", Message: message, HTTPStatus: http.StatusServiceUnavailable}
 	}
-	affinityKey := ""
-	if globalAccountProtection.config().SchedulerSessionAffinityEnabled {
-		affinityKey = schedulerAffinityKey(req, "xai")
-	}
 	if req.hostExclusions {
 		return delegateFiltered(req.Candidates, available), nil
 	}
-	chosen := pickSchedulerCandidateWithStrategy(schedulerRotationKey(req, "xai"), affinityKey, currentCPASchedulerStrategy(), available)
+	chosen := pickSchedulerCandidateByStrategy(schedulerRotationKey(req, "xai"), currentCPASchedulerStrategy(), available)
 	return schedulerPickResponse{AuthID: chosen.ID, Handled: true}, nil
 }
 
-func newNoAvailableCodexAuthError(bans []autobanRow, now int64, missingHealthyAccounts int) error {
-	message := "no available Codex auth candidates: all candidates are auto-banned by 429/401/402/403"
+func newNoAvailableCodexAuthError(missingHealthyAccounts int) error {
+	message := "no available Codex auth candidates: all candidates have invalid credentials (401/402/403)"
 	if missingHealthyAccounts > 0 {
 		message += fmt.Sprintf("; CPA candidate pool omitted %d healthy registered Codex account(s); refresh CPA auth scheduling state", missingHealthyAccounts)
-	}
-	if resetAt := earliestActiveBanReset(bans, now); resetAt > 0 {
-		message += "; earliest autoban reset at " + unixTime(resetAt)
 	}
 	return &schedulerRejectError{
 		Code:       "auth_unavailable",
@@ -4814,7 +3651,7 @@ func highestSchedulerCandidatePriority(candidates []schedulerAuthCandidate) int 
 	return highest
 }
 
-func countMissingHealthySchedulerAccounts(candidates []schedulerAuthCandidate, inventory []configuredAccount, bans []autobanRow, invalids []invalidAuthRow) int {
+func countMissingHealthySchedulerAccounts(candidates []schedulerAuthCandidate, inventory []configuredAccount, invalids []invalidAuthRow) int {
 	seenAccounts := make(map[string]bool, len(inventory))
 	missing := 0
 	for _, account := range inventory {
@@ -4825,7 +3662,7 @@ func countMissingHealthySchedulerAccounts(candidates []schedulerAuthCandidate, i
 		if status == "disabled" || status == "expired" || status == "unavailable" {
 			continue
 		}
-		if configuredMatchesAutoban(account, bans) || configuredMatchesInvalidAuth(account, invalids) {
+		if configuredMatchesInvalidAuth(account, invalids) {
 			continue
 		}
 		key := configuredAccountKey(account)
@@ -4877,214 +3714,25 @@ func aliasesIntersect(left, right []string) bool {
 	return false
 }
 
-func earliestActiveBanReset(bans []autobanRow, now int64) int64 {
-	var earliest int64
-	for _, ban := range bans {
-		if !ban.Active || ban.ResetAt <= now {
-			continue
-		}
-		if earliest == 0 || ban.ResetAt < earliest {
-			earliest = ban.ResetAt
-		}
-	}
-	return earliest
-}
-
-func isCodexSchedulerRequest(req schedulerPickRequest) bool {
-	if strings.EqualFold(strings.TrimSpace(req.Provider), "codex") {
+func (req schedulerPickRequest) includesProvider(provider string) bool {
+	if strings.EqualFold(strings.TrimSpace(req.Provider), provider) {
 		return true
 	}
-	if len(req.Providers) == 1 && strings.EqualFold(strings.TrimSpace(req.Providers[0]), "codex") {
-		return true
+	// Only hosts with exclusion support can merge filters across providers.
+	if len(req.Providers) > 1 && !req.hostExclusions {
+		return false
+	}
+	for _, name := range req.Providers {
+		if strings.EqualFold(strings.TrimSpace(name), provider) {
+			return true
+		}
 	}
 	return false
 }
 
 func schedulerPickRequiresPlugin(req schedulerPickRequest) bool {
-	if isXAISchedulerRequest(req) {
-		return globalSchedulerState.needsDatabase("xai", false)
-	}
-	if isCodexSchedulerRequest(req) {
-		return globalSchedulerState.needsDatabase("codex", globalAccountProtection.config().AccountProtectionEnabled)
-	}
-	return false
-}
-
-func expireAutobans(ctx context.Context, db *sql.DB, now int64) error {
-	res, err := db.ExecContext(ctx, `UPDATE autoban_bans SET active=0, released_at=?, release_reason='reset_at reached' WHERE active=1 AND reset_at <= ?`, now, now)
-	if err == nil {
-		if affected, rowsErr := res.RowsAffected(); rowsErr == nil && affected > 0 {
-			globalSchedulerState.invalidate()
-		}
-	}
-	return err
-}
-
-func reconcileAutobansWithQuotaSnapshots(ctx context.Context, db *sql.DB, now int64) error {
-	bans, err := queryActiveAutobans(ctx, db, now)
-	if err != nil {
-		return err
-	}
-	accounts := make([]accountRow, len(bans))
-	for i, ban := range bans {
-		accounts[i] = accountRow{
-			AuthID:    ban.AuthID,
-			AuthIndex: ban.AuthIndex,
-			Source:    ban.Source,
-			Provider:  ban.Provider,
-			AuthFile:  ban.AuthFile,
-		}
-	}
-	primarySnapshots := queryLatestAccountWindowQuotaSnapshots(ctx, db, accounts, 0, "primary")
-	secondarySnapshots := queryLatestAccountWindowQuotaSnapshots(ctx, db, accounts, 0, "secondary")
-	for i, ban := range bans {
-		primary := primarySnapshots[i]
-		secondary := secondarySnapshots[i]
-		if primary.ObservedAt <= ban.BannedAt {
-			primary = quotaWindowSnapshot{}
-		}
-		if secondary.ObservedAt <= ban.BannedAt {
-			secondary = quotaWindowSnapshot{}
-		}
-		shouldRelease := false
-		switch strings.ToLower(strings.TrimSpace(ban.Window)) {
-		case "5h", "primary":
-			shouldRelease = quotaWindowObserved(primary.Percent, primary.ResetAt) && !quotaWindowFull(primary.Percent, primary.ResetAt)
-		case "week", "7d", "secondary":
-			shouldRelease = quotaWindowObserved(secondary.Percent, secondary.ResetAt) && !quotaWindowFull(secondary.Percent, secondary.ResetAt)
-		default:
-			primaryObserved := quotaWindowObserved(primary.Percent, primary.ResetAt)
-			secondaryObserved := quotaWindowObserved(secondary.Percent, secondary.ResetAt)
-			shouldRelease = (primaryObserved || secondaryObserved) && !quotaWindowFull(primary.Percent, primary.ResetAt) && !quotaWindowFull(secondary.Percent, secondary.ResetAt)
-		}
-		if !shouldRelease {
-			continue
-		}
-		result, err := db.ExecContext(ctx, `
-UPDATE autoban_bans
-SET active=0, released_at=?, release_reason='quota recovered',
-  primary_used_percent=?,
-  primary_reset_at=?,
-  secondary_used_percent=?,
-  secondary_reset_at=?
-WHERE active=1 AND auth_id=? AND banned_at=? AND reset_at=?`, now, nullFloatPtr(primary.Percent), nullIntPtr(primary.ResetAt), nullFloatPtr(secondary.Percent), nullIntPtr(secondary.ResetAt), ban.AuthID, ban.BannedAt, ban.ResetAt)
-		if err != nil {
-			return err
-		}
-		if n, _ := result.RowsAffected(); n > 0 {
-			globalSchedulerState.invalidate()
-		}
-	}
-	return nil
-}
-
-func backfillAutobansFromUsage(ctx context.Context, db *sql.DB, now int64) error {
-	configured := readConfiguredAuthAccounts()
-	authSourceAuthoritative := globalCodexAuthSource.authoritative()
-	rows, err := db.QueryContext(ctx, `
-WITH latest AS (
-  SELECT
-    auth_id, auth_index, source, provider, requested_at, status_code, failed,
-    primary_used_percent, primary_reset_at, secondary_used_percent, secondary_reset_at,
-    ROW_NUMBER() OVER (
-      PARTITION BY lower(COALESCE(NULLIF(auth_id,''), NULLIF(source,''), NULLIF(auth_index,'')))
-      ORDER BY requested_at DESC, id DESC
-    ) AS rn
-  FROM usage_events
-  WHERE provider='codex'
-    AND COALESCE(NULLIF(auth_id,''), NULLIF(source,''), NULLIF(auth_index,'')) <> ''
-)
-SELECT auth_id, auth_index, source, provider, requested_at, status_code,
-primary_used_percent, primary_reset_at, secondary_used_percent, secondary_reset_at
-FROM latest
-WHERE rn=1
-  AND failed=1
-  AND status_code=429
-  AND (
-    (primary_used_percent >= 100 AND primary_reset_at > ?)
-    OR (secondary_used_percent >= 100 AND secondary_reset_at > ?)
-  )
-ORDER BY requested_at DESC
-LIMIT 1000`, now, now)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var authID, authIndex, source, provider string
-		var requestedAt int64
-		var status int
-		var pp, sp sql.NullFloat64
-		var pr, sr sql.NullInt64
-		if err := rows.Scan(&authID, &authIndex, &source, &provider, &requestedAt, &status, &pp, &pr, &sp, &sr); err != nil {
-			return err
-		}
-		rec := usageRecord{
-			Provider:  provider,
-			AuthID:    authID,
-			AuthIndex: authIndex,
-			Source:    source,
-		}
-		if isCodexAPIKeyUsageRecord(rec) {
-			continue
-		}
-		if recordReferencesMissingCurrentAuthFile(rec, configured, authSourceAuthoritative) {
-			continue
-		}
-		authFile, authFileMTime := authFileStateForRecord(rec)
-		if authFile != "" && authFileMTime > requestedAt && configuredRecordIdentityChanged(rec, authFile, configured) {
-			continue
-		}
-		key := invalidAuthIDForRecord(rec, authFile)
-		if key == "" {
-			continue
-		}
-		resetAt, window, reason := classifyStoredCodexBan(pp, pr, sp, sr, now)
-		if resetAt <= now {
-			continue
-		}
-		if hasLaterSuccessfulUsage(ctx, db, rec, requestedAt) {
-			continue
-		}
-		globalSchedulerState.beginRestrictionWrite("codex")
-		_, err := db.ExecContext(ctx, `
-INSERT INTO autoban_bans (
-  auth_id, auth_index, source, provider, window, reason, banned_at, reset_at, active,
-  last_status_code, primary_used_percent, primary_reset_at, secondary_used_percent, secondary_reset_at,
-  auth_file, auth_file_mtime, released_at, release_reason
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0, '')
-ON CONFLICT(auth_id) DO UPDATE SET
-  auth_index=excluded.auth_index,
-  source=excluded.source,
-  provider=excluded.provider,
-  window=excluded.window,
-  reason=excluded.reason,
-  banned_at=excluded.banned_at,
-  reset_at=excluded.reset_at,
-  active=CASE
-    WHEN excluded.reset_at > ? AND (COALESCE(autoban_bans.released_at,0)=0 OR excluded.banned_at > COALESCE(autoban_bans.released_at,0)) THEN 1
-    ELSE autoban_bans.active
-  END,
-  last_status_code=excluded.last_status_code,
-  primary_used_percent=excluded.primary_used_percent,
-  primary_reset_at=excluded.primary_reset_at,
-  secondary_used_percent=excluded.secondary_used_percent,
-  secondary_reset_at=excluded.secondary_reset_at,
-  auth_file=excluded.auth_file,
-  auth_file_mtime=excluded.auth_file_mtime,
-  released_at=CASE WHEN excluded.banned_at > COALESCE(autoban_bans.released_at,0) THEN 0 ELSE autoban_bans.released_at END,
-  release_reason=CASE WHEN excluded.banned_at > COALESCE(autoban_bans.released_at,0) THEN '' ELSE autoban_bans.release_reason END
-WHERE (autoban_bans.active=0 OR excluded.reset_at >= autoban_bans.reset_at)
-  AND (COALESCE(autoban_bans.released_at,0)=0 OR excluded.banned_at > COALESCE(autoban_bans.released_at,0) OR autoban_bans.active=1)`,
-			key, authIndex, source, provider, window, reason, requestedAt, resetAt, status,
-			nullFloatPtr(pp), nullIntPtr(pr), nullFloatPtr(sp), nullIntPtr(sr), authFile, authFileMTime, now,
-		)
-		globalSchedulerState.finishRestrictionWrite("codex")
-		if err != nil {
-			return err
-		}
-	}
-	return rows.Err()
+	return req.includesProvider("xai") && globalSchedulerState.needsDatabase("xai") ||
+		req.includesProvider("codex") && globalSchedulerState.needsDatabase("codex")
 }
 
 func backfillWorkspaceDeactivatedAuthsFromUsage(ctx context.Context, db *sql.DB) error {
@@ -5304,26 +3952,6 @@ func clearRecoveredAuthStatesFromUsage(ctx context.Context, db *sql.DB) error {
 		}
 		changed = true
 	}
-	bans, err := queryActiveAutobans(ctx, db, time.Now().Unix())
-	if err != nil {
-		return err
-	}
-	for _, ban := range bans {
-		rec := usageRecord{
-			Provider:  firstNonEmptyString(ban.Provider, "codex"),
-			AuthID:    ban.AuthID,
-			AuthIndex: ban.AuthIndex,
-			AuthFile:  ban.AuthFile,
-			Source:    ban.Source,
-		}
-		if !hasLaterSuccessfulUsage(ctx, db, rec, ban.BannedAt) {
-			continue
-		}
-		if _, err := db.ExecContext(ctx, `UPDATE autoban_bans SET active=0 WHERE active=1 AND auth_id=? AND banned_at=? AND reset_at=?`, ban.AuthID, ban.BannedAt, ban.ResetAt); err != nil {
-			return err
-		}
-		changed = true
-	}
 	if changed {
 		globalSchedulerState.invalidate()
 	}
@@ -5364,30 +3992,6 @@ FROM (
     AND `+triggerCond+`
 )`, args...).Scan(&count)
 	return err == nil && count > 0
-}
-
-func classifyStoredCodexBan(pp sql.NullFloat64, pr sql.NullInt64, sp sql.NullFloat64, sr sql.NullInt64, now int64) (int64, string, string) {
-	if pr.Valid {
-		pr.Int64 = normalizeUnixSeconds(pr.Int64)
-	}
-	if sr.Valid {
-		sr.Int64 = normalizeUnixSeconds(sr.Int64)
-	}
-	primaryFull := pp.Valid && pp.Float64 >= 100 && pr.Valid && pr.Int64 > now
-	secondaryFull := sp.Valid && sp.Float64 >= 100 && sr.Valid && sr.Int64 > now
-	if primaryFull && secondaryFull {
-		if sr.Int64 >= pr.Int64 {
-			return sr.Int64, "unknown", "backfilled: primary and secondary quota windows are full"
-		}
-		return pr.Int64, "unknown", "backfilled: primary and secondary quota windows are full"
-	}
-	if secondaryFull {
-		return sr.Int64, "unknown", "backfilled: secondary quota window is full"
-	}
-	if primaryFull {
-		return pr.Int64, "unknown", "backfilled: primary quota window is full"
-	}
-	return now, "", ""
 }
 
 func reconcileInvalidAuthSourceKinds(ctx context.Context, db *sql.DB) error {
@@ -5568,50 +4172,6 @@ WHERE active=1 AND auth_id=?`, invalid.AuthID)
 	return nil
 }
 
-func clearReplacedAutobans(ctx context.Context, db *sql.DB) error {
-	configured := readConfiguredAuthAccounts()
-	return clearReplacedAutobansForConfigured(ctx, db, configured)
-}
-
-func clearReplacedAutobansForConfigured(ctx context.Context, db *sql.DB, configured []configuredAccount) error {
-	if len(configured) == 0 {
-		return nil
-	}
-	bans, err := queryActiveAutobans(ctx, db, time.Now().Unix())
-	if err != nil {
-		return err
-	}
-	fileIndex := newConfiguredAuthFileIndex(configured)
-	now := time.Now().Unix()
-	changed := false
-	for _, ban := range bans {
-		baseline := ban.AuthFileMTime
-		if baseline <= 0 {
-			baseline = ban.BannedAt
-		}
-		for _, cfg := range fileIndex.matchingAccounts(ban) {
-			if cfg.AuthFileMTime <= baseline || !autobanAccountIdentityChanged(cfg, ban) {
-				continue
-			}
-			_, err := db.ExecContext(ctx, `
-UPDATE autoban_bans
-SET active=0,
-  released_at=?,
-  release_reason='auth file replaced'
-WHERE active=1 AND auth_id=?`, now, ban.AuthID)
-			if err != nil {
-				return err
-			}
-			changed = true
-			break
-		}
-	}
-	if changed {
-		globalSchedulerState.invalidate()
-	}
-	return nil
-}
-
 type configuredAuthFileIndex struct {
 	accounts []configuredAccount
 	byAlias  map[string][]int
@@ -5723,10 +4283,7 @@ func clearMissingConfiguredAuthState(ctx context.Context, db *sql.DB, configured
 	}
 	aliases := configuredAliasSet(configured)
 	strictAliases := configuredStrictAliasSet(configured)
-	if err := clearMissingInvalidAuths(ctx, db, aliases, strictAliases); err != nil {
-		return err
-	}
-	return clearMissingAutobans(ctx, db, aliases, strictAliases)
+	return clearMissingInvalidAuths(ctx, db, aliases, strictAliases)
 }
 
 func configuredAliasSet(configured []configuredAccount) map[string]struct{} {
@@ -5808,46 +4365,6 @@ func clearMissingInvalidAuths(ctx context.Context, db *sql.DB, configuredAliases
 			continue
 		}
 		if _, err := db.ExecContext(ctx, `UPDATE invalid_auths SET active=0 WHERE active=1 AND auth_id=?`, invalid.AuthID); err != nil {
-			return err
-		}
-		changed = true
-	}
-	if changed {
-		globalSchedulerState.invalidate()
-	}
-	return nil
-}
-
-func clearMissingAutobans(ctx context.Context, db *sql.DB, configuredAliases map[string]struct{}, configuredStrictAliases map[string]struct{}) error {
-	bans, err := queryActiveAutobans(ctx, db, time.Now().Unix())
-	if err != nil {
-		return err
-	}
-	changed := false
-	for _, ban := range bans {
-		cleanupAliases := fileBackedCleanupAliases(ban.AuthID, ban.AuthIndex, ban.Source, ban.AuthFile)
-		if len(cleanupAliases) > 0 {
-			if aliasesContainAny(configuredStrictAliases, cleanupAliases...) {
-				continue
-			}
-			if _, err := db.ExecContext(ctx, `UPDATE autoban_bans SET active=0 WHERE active=1 AND auth_id=?`, ban.AuthID); err != nil {
-				return err
-			}
-			changed = true
-			continue
-		}
-		strictAliases := strictAuthStateAliasesForValues(ban.AuthID, ban.AuthIndex, ban.Source, ban.AuthFile)
-		if len(strictAliases) == 0 && !fileBackedAuthState(ban.AuthID, ban.AuthIndex, ban.Source, ban.AuthFile) {
-			continue
-		}
-		if len(strictAliases) > 0 {
-			if aliasesContainAny(configuredStrictAliases, strictAliases...) {
-				continue
-			}
-		} else if aliasesContainAny(configuredAliases, ban.AuthID, ban.AuthIndex, ban.Source, ban.AuthFile) {
-			continue
-		}
-		if _, err := db.ExecContext(ctx, `UPDATE autoban_bans SET active=0 WHERE active=1 AND auth_id=?`, ban.AuthID); err != nil {
 			return err
 		}
 		changed = true
@@ -6008,38 +4525,6 @@ ORDER BY invalidated_at DESC`)
 		out = append(out, r)
 	}
 	return out, rows.Err()
-}
-
-func candidateMatchesActiveBan(candidate schedulerAuthCandidate, bans []autobanRow) bool {
-	matched, _ := candidateMatchesActiveBanIndexes(candidate, bans)
-	return matched
-}
-
-func candidateMatchesActiveBanIndexes(candidate schedulerAuthCandidate, bans []autobanRow) (bool, []int) {
-	aliases := schedulerCandidateAliases(candidate)
-	strictAliases := schedulerCandidateStrictAliases(candidate)
-	if len(aliases) == 0 {
-		return false, nil
-	}
-	var indexes []int
-	for i, ban := range bans {
-		banAliases := normalizeAccountAliases(ban.AuthID, ban.AuthIndex, ban.Source, ban.AuthFile)
-		candidateAliases := aliases
-		if strict := strictAuthStateAliasesForValues(ban.AuthID, ban.AuthIndex, ban.Source, ban.AuthFile); len(strict) > 0 {
-			banAliases = strict
-			candidateAliases = strictAliases
-		}
-		for _, banAlias := range banAliases {
-			for _, alias := range candidateAliases {
-				if alias != "" && alias == banAlias {
-					indexes = append(indexes, i)
-					goto nextBan
-				}
-			}
-		}
-	nextBan:
-	}
-	return len(indexes) > 0, indexes
 }
 
 func candidateMatchesInvalidAuth(candidate schedulerAuthCandidate, invalids []invalidAuthRow) bool {

@@ -17,6 +17,30 @@ import (
 	"time"
 )
 
+func TestRecentQuotaTriggersIgnoreLegacyProbes(t *testing.T) {
+	db := newMemoryTestDB(t)
+	ctx := context.Background()
+	for _, run := range []quotaTriggerRun{
+		{AuthID: "a", Mode: "manual", Status: "success", HTTPStatus: 200, FinishedAt: 10},
+		{AuthID: "a", Mode: "probe", Status: "failed", HTTPStatus: 404, FinishedAt: 20},
+	} {
+		if err := recordQuotaTriggerRun(ctx, db, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs, err := queryRecentQuotaTriggerRuns(ctx, db, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].Mode != "manual" || runs[0].HTTPStatus != 200 {
+		t.Fatalf("expected only the manual result, got %+v", runs)
+	}
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM quota_trigger_runs").Scan(&count); err != nil || count != 2 {
+		t.Fatalf("trigger history: count=%d err=%v", count, err)
+	}
+}
+
 func freshActivationQuota() *quotaActivationQuota {
 	now := time.Now().Unix()
 	primaryDuration := int64((7 * 24 * time.Hour).Seconds())

@@ -62,7 +62,7 @@ func TestAccountQuotaAliasSetsKeepUniqueAccountIdentity(t *testing.T) {
 }
 
 func TestAccountWindowTokensDeduplicatesEventsAcrossAliasChunks(t *testing.T) {
-	db := newProtectionTestDB(t)
+	db := newMemoryTestDB(t)
 	now := time.Now().Unix()
 	aliases := make([]string, 0, 251)
 	for i := 0; i < 250; i++ {

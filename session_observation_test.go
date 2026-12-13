@@ -59,22 +59,3 @@ func TestCodexSessionObservation(t *testing.T) {
 		t.Fatal("classified free text")
 	}
 }
-
-func TestCodexPickUsesCanonicalSessionAndCaller(t *testing.T) {
-	req := affinityTestRequest("")
-	req.Options.Metadata = map[string]any{"canonical_session_id": "thread:fixture", "caller_scope": "a"}
-	key := schedulerAffinityKey(req, "codex")
-	req.Options.Headers = map[string][]string{"Session-Id": {"alias"}}
-	if key == "" || schedulerAffinityKey(req, "codex") != key {
-		t.Fatal("canonical identity not used")
-	}
-	req.Options.Metadata["caller_scope"] = "b"
-	if schedulerAffinityKey(req, "codex") == key {
-		t.Fatal("caller isolation missing")
-	}
-	req.Options.Metadata = nil
-	req.Options.Headers = map[string][]string{"X-Client-Request-Id": {"single-request"}}
-	if schedulerAffinityKey(req, "codex") == "" {
-		t.Fatal("legacy pi session fallback missing")
-	}
-}

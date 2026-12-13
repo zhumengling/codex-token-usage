@@ -189,6 +189,29 @@ with tempfile.TemporaryDirectory() as directory, sync_playwright() as runtime:
     page.locator("#refresh").click()
     page.wait_for_function("homeData?.version")
     assert page.evaluate("localStorage.getItem(deviceKey)") is None
+    page.route("**/v0/management/auth-files", lambda route: route.fulfill(json={"files": [
+        {"name": "fixture.json", "provider": "codex", "cooldowns": [
+            {"scope": "credential", "reason": "credential_quota", "retry_at": "2099-01-01T01:00:00Z", "http_status": 429},
+            {"scope": "model", "model_key": "model-only", "reason": "quota", "retry_at": "2099-01-01T02:00:00Z"},
+            {"scope": "model", "model_key": "expired", "retry_at": "2000-01-01T00:00:00Z"}]},
+        {"name": "other.json", "provider": "other", "cooldowns": [{"retry_at": "2099-01-01T01:00:00Z"}]}
+    ]}))
+    page.evaluate("navigate('codex')")
+    expect(page.locator("#account-429-bans")).to_have_text("1")
+    page.locator("#autoban-release-card").click()
+    expect(page.locator(".native-cooldown")).to_have_count(2)
+    expect(page.locator(".native-cooldown").first).to_contain_text("整个凭证")
+    expect(page.locator(".native-cooldown").last).to_contain_text("model-only")
+    for control in ["all", "selected", "select-page"]:
+        expect(page.locator("#autoban-release-" + control)).to_be_hidden()
+    for width in [390, 1440]:
+        page.set_viewport_size({"width": width, "height": 900})
+        assert page.locator("#autoban-release-list").evaluate("el => el.scrollWidth <= el.clientWidth")
+    page.unroute("**/v0/management/auth-files")
+    page.route("**/v0/management/auth-files", lambda route: route.fulfill(status=503))
+    page.locator("#autoban-release-refresh").click()
+    expect(page.locator("#account-429-bans")).to_have_text("—")
+    expect(page.locator("#autoban-release-status")).to_contain_text("无法读取")
     assert not errors, errors
     second.close()
     context.close()

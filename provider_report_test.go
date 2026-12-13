@@ -138,7 +138,7 @@ func TestUsageHandleDistinguishesWriteAndStateFailures(t *testing.T) {
 	exec(`CREATE TRIGGER reject_fixture BEFORE INSERT ON usage_events BEGIN SELECT RAISE(ABORT, 'fixture insert rejection'); END`)
 	call("usage_write_failed")
 	exec(`DROP TRIGGER reject_fixture`)
-	exec(`DROP TABLE account_protection_reservations`)
+	exec(`DROP TABLE invalid_auths`)
 	call("")
 	var rows int
 	status := globalStore.ingestion.status()

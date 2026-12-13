@@ -2,11 +2,26 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func newMemoryTestDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(schemaSQL + archiveSchema); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
 
 func newTestStore(t *testing.T) *store {
 	t.Helper()
@@ -283,89 +298,20 @@ summary_precompute_active_window_ttl_seconds: 900
 	}
 }
 
-func TestQuotaTriggerWarningLabelAndConfigCompatibility(t *testing.T) {
-	const warningName = "开启定时额度触发（不建议账号多的情况下开启）"
-	found := false
-	for _, field := range pluginConfigFields() {
-		if field.Name == warningName {
-			found = true
-			break
+func TestPluginIgnoresRetiredSchedulingConfig(t *testing.T) {
+	for _, key := range []string{
+		"scheduler_session_affinity_enabled", "session_affinity_enabled", "同一个Session优先固定到同一个账号",
+		"account_protection_enabled", "开启账号保护调度（可能会影响缓存）", "开启账号保护调度",
+		"quota_trigger_enabled", "开启定时额度触发（不建议账号多的情况下开启）", "开启定时额度触发",
+	} {
+		for _, field := range pluginConfigFields() {
+			if field.Name == key {
+				t.Fatalf("retired setting still advertised: %s", key)
+			}
 		}
-	}
-	if !found {
-		t.Fatalf("plugin config fields do not contain %q", warningName)
-	}
-	for _, key := range []string{"quota_trigger_enabled", warningName, "开启定时额度触发"} {
 		cfg := defaultPluginConfig()
-		cfg.QuotaTriggerEnabled = false
-		cfg = parsePluginConfigYAML([]byte(key+": true\n"), cfg)
-		if !cfg.QuotaTriggerEnabled {
-			t.Fatalf("quota trigger config key %q was not accepted", key)
-		}
-	}
-}
-
-func TestSessionAffinityConfigLabelAndCompatibility(t *testing.T) {
-	const label = "同一个Session优先固定到同一个账号"
-	fields := pluginConfigFields()
-	index := -1
-	for i, field := range fields {
-		if field.Name == label {
-			index = i
-			break
-		}
-	}
-	if index < 0 {
-		t.Fatalf("plugin config fields do not contain %q", label)
-	}
-	if index+1 >= len(fields) || fields[index+1].Name != "自动更新模型价格表" {
-		t.Fatalf("session affinity field should be immediately above model price auto-update field, got %q", fields[index+1].Name)
-	}
-	if !defaultPluginConfig().SchedulerSessionAffinityEnabled {
-		t.Fatal("session affinity should remain enabled by default for compatibility")
-	}
-	for _, key := range []string{"scheduler_session_affinity_enabled", "session_affinity_enabled", label} {
-		cfg := defaultPluginConfig()
-		cfg = parsePluginConfigYAML([]byte(key+": false\n"), cfg)
-		if cfg.SchedulerSessionAffinityEnabled {
-			t.Fatalf("session affinity config key %q was not accepted", key)
-		}
-	}
-}
-
-func TestAccountProtectionWarningLabelIsLastConfigGroupAndKeepsCompatibility(t *testing.T) {
-	const warningName = "开启账号保护调度（可能会影响缓存）"
-	wantLastGroup := []string{
-		warningName,
-		"Free 并发上限",
-		"Plus 并发上限",
-		"K12 并发上限",
-		"Team 并发上限",
-		"Pro 并发上限",
-		"Free 5 分钟 Token 上限",
-		"Plus 5 分钟 Token 上限",
-		"K12 5 分钟 Token 上限",
-		"Team 5 分钟 Token 上限",
-		"Pro 5 分钟 Token 上限",
-		"账号保护 Token 窗口秒数",
-		"账号保护预约超时秒数",
-	}
-	fields := pluginConfigFields()
-	if len(fields) < len(wantLastGroup) {
-		t.Fatalf("plugin config fields = %d, want at least %d", len(fields), len(wantLastGroup))
-	}
-	lastGroup := fields[len(fields)-len(wantLastGroup):]
-	for i, want := range wantLastGroup {
-		if lastGroup[i].Name != want {
-			t.Fatalf("last config group field %d = %q, want %q", i, lastGroup[i].Name, want)
-		}
-	}
-	for _, key := range []string{"account_protection_enabled", warningName, "开启账号保护调度"} {
-		cfg := defaultPluginConfig()
-		cfg.AccountProtectionEnabled = false
-		cfg = parsePluginConfigYAML([]byte(key+": true\n"), cfg)
-		if !cfg.AccountProtectionEnabled {
-			t.Fatalf("account protection config key %q was not accepted", key)
+		if got := parsePluginConfigYAML([]byte(key+": true\n"), cfg); got != cfg {
+			t.Fatalf("retired setting %s changed the plugin config", key)
 		}
 	}
 }

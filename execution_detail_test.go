@@ -129,23 +129,17 @@ func TestExplicitUnitQuote(t *testing.T) {
 	}
 }
 
-func TestSchedulerExclusionAndProtectedWeights(t *testing.T) {
+func TestSchedulerExclusionAndLegacyWeights(t *testing.T) {
 	all := []schedulerAuthCandidate{{ID: "blocked"}, {ID: "A", Attributes: map[string]string{"weight": "3"}}, {ID: "B", Attributes: map[string]string{"weight": "1"}}, {ID: "off", Attributes: map[string]string{"weight": "0"}}}
 	delegated := delegateFiltered(all, all[1:])
 	if delegated.Handled || len(delegated.ExcludeCandidates) != 1 || delegated.ExcludeCandidates[0] != "blocked" {
 		t.Fatal(delegated)
 	}
-	states := make([]protectionCandidate, 0, 3)
-	for _, c := range all[1:] {
-		states = append(states, protectionCandidate{Candidate: c, AuthID: c.ID, Limit: 3})
-	}
+	var rotation schedulerRotationManager
 	counts := map[string]int{}
 	for i := 0; i < 8; i++ {
-		s, ok := chooseProtectedCandidateWithStrategy(states, "test-weights", "", cpaSchedulerWeighted)
-		if !ok {
-			t.Fatal("no candidate")
-		}
-		counts[s.AuthID]++
+		selected := rotation.pickWeighted("test-weights", all[1:])
+		counts[selected.ID]++
 	}
 	if counts["A"] != 6 || counts["B"] != 2 || counts["off"] != 0 {
 		t.Fatal(counts)
