@@ -74,7 +74,7 @@ func TestXAIOrdinaryRateLimitHonorsShortRetryAfter(t *testing.T) {
 }
 
 func TestXAIUsageScopeIsSeparateFromOtherProviders(t *testing.T) {
-	db := newProtectionTestDB(t)
+	db := newMemoryTestDB(t)
 	now := time.Now().Unix()
 	for _, provider := range []string{"codex", "xai", "gemini"} {
 		if _, err := db.Exec(`INSERT INTO usage_events (requested_at, provider, auth_id, auth_index, total_tokens) VALUES (?, ?, ?, ?, 10)`, now, provider, provider, provider); err != nil {
@@ -95,7 +95,7 @@ func TestXAIUsageScopeIsSeparateFromOtherProviders(t *testing.T) {
 }
 
 func TestXAIFreeUsageExhaustedStateSurvivesConcurrentSuccess(t *testing.T) {
-	db := newProtectionTestDB(t)
+	db := newMemoryTestDB(t)
 	now := time.Now()
 	failure := usageRecord{
 		Provider:    "xai",
@@ -129,7 +129,7 @@ func TestXAIFreeUsageExhaustedStateSurvivesConcurrentSuccess(t *testing.T) {
 }
 
 func TestXAITransientStateClearsAfterSuccess(t *testing.T) {
-	db := newProtectionTestDB(t)
+	db := newMemoryTestDB(t)
 	now := time.Now()
 	failure := usageRecord{
 		Provider:    "xai",
@@ -156,7 +156,7 @@ func TestXAITransientStateClearsAfterSuccess(t *testing.T) {
 }
 
 func TestXAI401MaintenanceUsesRecordedFileRevision(t *testing.T) {
-	db := newProtectionTestDB(t)
+	db := newMemoryTestDB(t)
 	const observedAt int64 = 1_700_000_000
 	if _, err := db.Exec(`
 INSERT INTO xai_account_states (
@@ -192,7 +192,7 @@ INSERT INTO xai_account_states (
 }
 
 func TestXAI401MaintenanceClearsMissingPhysicalFile(t *testing.T) {
-	db := newProtectionTestDB(t)
+	db := newMemoryTestDB(t)
 	const observedAt int64 = 1_700_000_000
 	if _, err := db.Exec(`
 INSERT INTO xai_account_states (
@@ -232,7 +232,7 @@ INSERT INTO xai_account_states (
 func TestResolveXAIStateFileLifecycle(t *testing.T) {
 	const observedAt int64 = 1_700_000_000
 	t.Run("absent file resolves", func(t *testing.T) {
-		db := newProtectionTestDB(t)
+		db := newMemoryTestDB(t)
 		t.Setenv("CPA_AUTH_DIR", t.TempDir())
 		insertXAIResolveState(t, db, "missing.json", xaiStateUnauthorized, "missing.json", observedAt, observedAt)
 		tx, err := db.Begin()
@@ -244,7 +244,7 @@ func TestResolveXAIStateFileLifecycle(t *testing.T) {
 	})
 
 	t.Run("same file revision is preserved", func(t *testing.T) {
-		db := newProtectionTestDB(t)
+		db := newMemoryTestDB(t)
 		dir := t.TempDir(); t.Setenv("CPA_AUTH_DIR", dir)
 		path := filepath.Join(dir, "same.json")
 		if err := os.WriteFile(path, []byte(`{"type":"xai"}`), 0600); err != nil { t.Fatal(err) }
@@ -259,7 +259,7 @@ func TestResolveXAIStateFileLifecycle(t *testing.T) {
 	})
 
 	t.Run("newer replacement is kept", func(t *testing.T) {
-		db := newProtectionTestDB(t)
+		db := newMemoryTestDB(t)
 		dir := t.TempDir(); t.Setenv("CPA_AUTH_DIR", dir)
 		path := filepath.Join(dir, "replaced.json")
 		if err := os.WriteFile(path, []byte(`{"type":"xai","new":true}`), 0600); err != nil { t.Fatal(err) }
@@ -275,7 +275,7 @@ func TestResolveXAIStateFileLifecycle(t *testing.T) {
 	})
 
 	t.Run("stable identity replacement is kept within same second", func(t *testing.T) {
-		db := newProtectionTestDB(t)
+		db := newMemoryTestDB(t)
 		dir := t.TempDir(); t.Setenv("CPA_AUTH_DIR", dir)
 		path := filepath.Join(dir, "identity.json")
 		if err := os.WriteFile(path, []byte(`{"type":"xai","replacement":true}`), 0600); err != nil { t.Fatal(err) }
@@ -296,7 +296,7 @@ func TestResolveXAIStateFileLifecycle(t *testing.T) {
 func TestResolveXAIRuntimeAnd429States(t *testing.T) {
 	const observedAt int64 = 1_700_000_000
 	t.Run("disabled runtime credential resolves", func(t *testing.T) {
-		db := newProtectionTestDB(t)
+		db := newMemoryTestDB(t)
 		insertXAIResolveState(t, db, "runtime-id", xaiStateForbidden, "", observedAt, 0)
 		inventory := []configuredAccount{{AuthID: "runtime-id", Provider: "xai", AuthSourceKind: authSourceKindRuntimeOnly, Disabled: true}}
 		tx, err := db.Begin(); if err != nil { t.Fatal(err) }
@@ -307,7 +307,7 @@ func TestResolveXAIRuntimeAnd429States(t *testing.T) {
 	})
 
 	t.Run("429 can be manually released", func(t *testing.T) {
-		db := newProtectionTestDB(t)
+		db := newMemoryTestDB(t)
 		insertXAIResolveState(t, db, "limited.json", xaiStateRateLimited, "limited.json", observedAt, observedAt)
 		tx, err := db.Begin(); if err != nil { t.Fatal(err) }
 		result, changed, err := resolveXAIStateItem(context.Background(), tx, xaiStateResolveRequestItem{StateKey: "limited.json", ExpectedState: xaiStateRateLimited, Action: "manual_release"}, nil, nil)
@@ -351,7 +351,7 @@ VALUES ('blocked', 'blocked', 'blocked', 'xai', 'free_usage_exhausted', 'test', 
 	}
 }
 
-func TestXAISchedulerUsesFillFirstWhenAffinityDisabled(t *testing.T) {
+func TestLegacyXAISchedulerUsesFillFirst(t *testing.T) {
 	resetSchedulerSelectionState(t)
 	oldSource := globalXAIAuthSource
 	oldCaller := hostAuthCaller
@@ -372,11 +372,6 @@ func TestXAISchedulerUsesFillFirstWhenAffinityDisabled(t *testing.T) {
 	t.Setenv("CPA_CONFIG_PATH", configPath)
 	resetCPASchedulerStrategyCache()
 	t.Cleanup(resetCPASchedulerStrategyCache)
-	oldCfg := globalAccountProtection.config()
-	cfg := defaultPluginConfig()
-	cfg.SchedulerSessionAffinityEnabled = false
-	globalAccountProtection.configure(cfg)
-	t.Cleanup(func() { globalAccountProtection.configure(oldCfg) })
 	s := &store{}
 	t.Cleanup(s.close)
 	db, _, err := s.open(context.Background())
@@ -392,7 +387,6 @@ VALUES ('blocked', 'blocked', 'blocked', 'xai', 'rate_limited', 'test', ?, ?, 1,
 	req := schedulerPickRequest{
 		Provider: "xai",
 		Model:    "grok-test",
-		Options:  schedulerOptions{Headers: map[string][]string{"Session-Id": {"ignored-xai-session"}}},
 		Candidates: []schedulerAuthCandidate{
 			{ID: "blocked", Provider: "xai", Priority: 1, Attributes: map[string]string{"auth_index": "blocked"}},
 			{ID: "b", Provider: "xai", Priority: 1, Attributes: map[string]string{"auth_index": "b"}},
@@ -407,5 +401,22 @@ VALUES ('blocked', 'blocked', 'blocked', 'xai', 'rate_limited', 'test', ?, ?, 1,
 		if !resp.Handled || resp.AuthID != "a" {
 			t.Fatalf("xAI fill-first response[%d]=%+v, want a", i, resp)
 		}
+	}
+	req.hostExclusions = true
+	resp, err := s.pickAuth(context.Background(), req)
+	if err != nil || resp.Handled || resp.AuthID != "" || len(resp.ExcludeCandidates) != 1 || resp.ExcludeCandidates[0] != "blocked" {
+		t.Fatalf("expected xAI exclusions for CPA, got %+v, err=%v", resp, err)
+	}
+	if _, err := db.Exec(`INSERT INTO invalid_auths
+		(auth_id,auth_index,provider,reason,invalidated_at,active,last_status_code)
+		VALUES ('blocked-codex','blocked-codex','codex','invalid',?,1,401)`, now); err != nil {
+		t.Fatal(err)
+	}
+	req.Provider = ""
+	req.Providers = []string{"xai", "codex"}
+	req.Candidates = append(req.Candidates, schedulerAuthCandidate{ID: "blocked-codex", Provider: "codex"})
+	resp, err = s.pickAuth(context.Background(), req)
+	if err != nil || resp.Handled || len(resp.ExcludeCandidates) != 2 || resp.ExcludeCandidates[0] != "blocked" || resp.ExcludeCandidates[1] != "blocked-codex" {
+		t.Fatalf("expected both providers' exclusions, got %+v, err=%v", resp, err)
 	}
 }

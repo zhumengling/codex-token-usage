@@ -11,7 +11,7 @@ import (
 
 func TestTrendRetainsLatest240Buckets(t *testing.T) {
 	ctx := context.Background()
-	db := newProtectionTestDB(t)
+	db := newMemoryTestDB(t)
 	first := time.Date(2024, 1, 1, 12, 0, 0, 0, time.Local)
 	_, err := db.Exec(`WITH RECURSIVE days(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM days WHERE n<242)
 INSERT INTO usage_events(requested_at, provider,total_tokens) SELECT ?+n*86400,'vendor',1 FROM days`, first.Unix())

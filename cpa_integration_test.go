@@ -27,9 +27,13 @@ func TestCPAProviderIntegration(t *testing.T) {
 		t.Skip("set CPA_TEST_BINARIES and CPA_TEST_PLUGIN to run native host integration")
 	}
 	for _, binary := range binaries {
-		t.Run(filepath.Base(filepath.Dir(binary)), func(t *testing.T) {
+		version := filepath.Base(filepath.Dir(binary))
+		if version == "windows" || version == "linux" {
+			version = filepath.Base(filepath.Dir(filepath.Dir(binary)))
+		}
+		t.Run(version, func(t *testing.T) {
 			testCPAProviderHost(t, binary, plugin, false)
-			if strings.Contains(filepath.ToSlash(binary), "/8.1.8/") {
+			if !strings.Contains(filepath.ToSlash(binary), "/8.0.") {
 				t.Run("stream-billing", func(t *testing.T) { testCPAProviderHost(t, binary, plugin, true) })
 			}
 		})
@@ -48,6 +52,17 @@ func testCPAProviderHost(t *testing.T, binary, plugin string, billing bool) {
 			if request.URL.Path != "/responses" || request.Header.Get("Authorization") != "Bearer "+secret {
 				writer.WriteHeader(http.StatusBadRequest)
 				return
+			}
+			if billing {
+				var payload struct {
+					CacheKey string `json:"prompt_cache_key"`
+				}
+				if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+					t.Error(err)
+				}
+				if payload.CacheKey != "fixture-session" || (request.Header.Get("Session-Id") != "fixture-session" && request.Header.Get("Session_id") != "fixture-session") {
+					t.Errorf("upstream %t received session headers %q / %q, cache key %q", quota, request.Header.Get("Session-Id"), request.Header.Get("Session_id"), payload.CacheKey)
+				}
 			}
 			if billing && quota {
 				writer.Header().Set("Content-Type", "text/event-stream")
@@ -117,6 +132,7 @@ plugins:
       summary_precompute_enabled: false
 `, port, managementSecret, accessSecret, filepath.Join(parent, "auth"), withQuota.URL, withQuotaSecret, withoutQuota.URL, withoutQuotaSecret, filepath.Join(parent, "plugins"))
 	if billing {
+		config = strings.Replace(config, "routing: {retry:", "routing: {strategy: fill-first, session-affinity: true, retry:", 1)
 		config = strings.ReplaceAll(config, "alias: fixture-b", "alias: fixture-a")
 		config = strings.Replace(config, "keys: [{api-key:", "priority: 10\n    keys: [{api-key:", 1)
 		config += "\nupstream: {codex: {stream-bootstrap-buffering: true}}\n"
@@ -210,7 +226,8 @@ plugins:
 		return loadSummary() && summary.Version == pluginVersion && len(summary.Quotas) == 2
 	})
 	if billing {
-		body, code, err := request(http.MethodPost, "/v1/responses", accessSecret, `{"model":"fixture-a","input":"fixture","stream":true}`)
+		const sessionBody = `{"model":"fixture-a","input":"fixture","prompt_cache_key":"fixture-session","stream":true}`
+		body, code, err := request(http.MethodPost, "/v1/responses", accessSecret, sessionBody)
 		if err != nil || code != 200 || !strings.Contains(string(body), "response.completed") {
 			t.Fatalf("stream failover status=%d err=%v body=%s", code, err, body)
 		}
@@ -228,6 +245,14 @@ plugins:
 			default:
 				t.Fatalf("unexpected provider %+v", row)
 			}
+		}
+		body, code, err = request(http.MethodPost, "/v1/responses", accessSecret, sessionBody)
+		if err != nil || code != http.StatusOK || !strings.Contains(string(body), "response.completed") {
+			t.Fatalf("session follow-up status=%d err=%v body=%s", code, err, body)
+		}
+		waitFor("session follow-up", func() bool { return loadSummary() && summary.Totals.Requests >= 3 })
+		if summary.Totals.Requests != 3 || summary.Totals.Failed != 1 {
+			t.Fatalf("follow-up retried the failed credential: %+v", summary.Totals)
 		}
 		return
 	}
@@ -314,6 +339,7 @@ plugins:
 		return true
 	})
 	if python := os.Getenv("CPA_BROWSER_TEST_PYTHON"); python != "" {
+		t.Log("running desktop and mobile dashboard browser checks")
 		cmd := exec.Command(python, "tests/dashboard_browser.py", base)
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("dashboard browser: %v\n%s", err, output)

@@ -6,7 +6,6 @@ const managementApi='/v0/management/plugins/__PLUGIN_ID__/summary';
 const managementExportApi='/v0/management/plugins/__PLUGIN_ID__/export';
 const providerReportApi='/v0/management/plugins/__PLUGIN_ID__/provider-report';
 const providerBudgetConfigApi='/v0/management/plugins/__PLUGIN_ID__/config';
-const managementAutobanReleaseApi='/v0/management/plugins/__PLUGIN_ID__/autobans/release';
 const managementInvalidAuthResolveApi='/v0/management/plugins/__PLUGIN_ID__/invalid-auths/resolve';
 const managementXAIStateResolveApi='/v0/management/plugins/__PLUGIN_ID__/xai-states/resolve';
 const managementAuthImportPreviewApi='/v0/management/plugins/__PLUGIN_ID__/auth-import/preview';
@@ -495,7 +494,7 @@ function initAutobanReleaseControl(){
   document.getElementById('autoban-release-card').onclick=openAutobanReleaseModal;
   document.getElementById('autoban-release-close').onclick=closeAutobanReleaseModal;
   document.getElementById('autoban-release-close-bottom').onclick=closeAutobanReleaseModal;
-  document.getElementById('autoban-release-refresh').onclick=async()=>{setAutobanReleaseStatus('正在刷新 429 账号...','');await load(true,true);renderAutobanReleaseModal()};
+  document.getElementById('autoban-release-refresh').onclick=async()=>{setAutobanReleaseStatus('正在刷新账号状态...','');await load(true,true);renderAutobanReleaseModal()};
   document.getElementById('autoban-release-all').onclick=releaseAllAutobans;
   document.getElementById('autoban-release-select-page').onclick=selectCurrentAutobanReleasePage;
   document.getElementById('autoban-release-selected').onclick=releaseSelectedAutobans;
@@ -541,11 +540,11 @@ function openWorkspaceDeactivatedModal(){
 function closeWorkspaceDeactivatedModal(){workspaceDeactivatedModal.hidden=true}
 function openAutobanReleaseModal(){
 	autobanReleasePage=1;
-	renderAutobanReleaseModal();
-	autobanReleaseModal.hidden=false;
-	setTimeout(()=>document.getElementById(isXAIPool()?'autoban-release-refresh':'autoban-release-selected').focus(),0);
+  autobanReleaseModal.hidden=false;
+  renderAutobanReleaseModal();
+  document.getElementById('autoban-release-refresh').focus();
 }
-function closeAutobanReleaseModal(){autobanReleaseModal.hidden=true}
+function closeAutobanReleaseModal(){clearTimeout(cooldownTimer);autobanReleaseModal.hidden=true}
 function batchProxyKey(){
   const key=managementKey();
   if(key){keyEl.value=key;safeStorageSet(safeSessionStorage(),'cpa_token_usage_key',key)}
@@ -752,7 +751,7 @@ function workspaceDeactivatedRows(){
 }
 function autobanReleaseRows(){
   if(isXAIPool())return sortAutobansByRemaining(xaiManagementRows(['free_usage_exhausted','rate_limited']));
-  return sortAutobansByRemaining(((lastData&&lastData.autobans)||[]).filter(is429Autoban));
+  return (lastData?.cooldowns||[]).filter(r=>r.until>Date.now());
 }
 function sameAuthIdentity(a,b){
   const strictA=strictAuthAliases(a);
@@ -859,12 +858,6 @@ function removeAuthFilesFromCurrentData(names){
   }
   if(Array.isArray(lastData.xai_states))lastData.xai_states=lastData.xai_states.filter(keep);
   if(Array.isArray(lastData.xai_accounts))lastData.xai_accounts=lastData.xai_accounts.filter(keep);
-}
-function removeAutobansFromCurrentData(rows){
-  if(!lastData||!Array.isArray(lastData.autobans))return;
-  const removed=new Set((rows||[]).map(autobanReleaseKey).filter(Boolean));
-  if(!removed.size)return;
-  lastData.autobans=lastData.autobans.filter(r=>!removed.has(autobanReleaseKey(r)));
 }
 function removeXAIStatesFromCurrentData(rows){
   if(!lastData)return;
@@ -1012,18 +1005,17 @@ function renderAutobanReleaseModal(){
   const page=pagedAutobanReleaseRows();
   const rows=page.rows;
   const xai=isXAIPool();
-  document.getElementById('autoban-release-title').textContent=xai?'xAI 429 状态':'管理 429 禁用账号';
-  document.getElementById('autoban-release-all').hidden=false;
-  document.getElementById('autoban-release-select-page').hidden=false;
-  document.getElementById('autoban-release-selected').hidden=false;
-  document.getElementById('autoban-release-all').textContent=xai?'解除所有 xAI 429':'解除所有 429';
-  document.getElementById('autoban-release-selected').textContent=xai?'解除选中状态':'解除选中';
-  const rowKeys=new Set(rows.map(autobanReleaseKey));
-  autobanReleaseSelected=new Set([...autobanReleaseSelected].filter(k=>rowKeys.has(k)));
-  document.getElementById('autoban-release-summary').textContent='已选 '+autobanReleaseSelected.size+' / 共 '+rows.length+' 个';
+  document.getElementById('autoban-release-title').textContent=xai?'xAI 429 状态':'CPA 冷却详情';
+  for(const id of ['all','select-page','selected'])document.getElementById('autoban-release-'+id).hidden=!xai;
   document.getElementById('autoban-release-page-label').textContent=autobanReleasePage+' / '+page.pages;
   document.getElementById('autoban-release-prev').disabled=autobanReleasePage<=1;
   document.getElementById('autoban-release-next').disabled=autobanReleasePage>=page.pages;
+  if(!xai)return renderCPACooldowns(page);
+  document.getElementById('autoban-release-all').textContent='解除所有 xAI 429';
+  document.getElementById('autoban-release-selected').textContent='解除选中状态';
+  const rowKeys=new Set(rows.map(autobanReleaseKey));
+  autobanReleaseSelected=new Set([...autobanReleaseSelected].filter(k=>rowKeys.has(k)));
+  document.getElementById('autoban-release-summary').textContent='已选 '+autobanReleaseSelected.size+' / 共 '+rows.length+' 个';
   document.getElementById('autoban-release-select-page').disabled=rows.length===0;
   document.getElementById('autoban-release-all').disabled=rows.length===0;
   document.getElementById('autoban-release-selected').disabled=autobanReleaseSelected.size===0;
@@ -1156,7 +1148,6 @@ function deleteAllWorkspaceDeactivatedAuths(){
 }
 function releaseAllAutobans(){
   if(isXAIPool())return releaseXAIStateRows(autobanReleaseRows(),'确认解除所有 xAI 429 状态？账号认证文件会保留。','正在解除所有 xAI 429 状态...');
-  releaseAutobanRows(autobanReleaseRows(),'确认解除所有 429 禁用账号？','正在解除所有 429 禁用账号...','all429');
 }
 async function deleteSelectedInvalidAuths(){
   if(isXAIPool())return manageXAIStateRows(selectedInvalidAuthRows(),'invalid-auth','确认处理选中的 xAI 401 账号？物理 JSON 会删除，运行时凭据只在本次运行禁用。','正在处理选中的 xAI 401 账号...');
@@ -1173,7 +1164,6 @@ async function deleteSelectedWorkspaceDeactivatedAuths(){
 }
 async function releaseSelectedAutobans(){
   if(isXAIPool())return releaseXAIStateRows(selectedAutobanReleaseRows(),'确认解除选中的 xAI 429 状态？账号认证文件会保留。','正在解除选中的 xAI 429 状态...');
-  return releaseAutobanRows(selectedAutobanReleaseRows(),'确认解除选中的 429 禁用账号？','正在解除选中的 429 禁用账号...','selected');
 }
 function xaiManagementContext(prefix){
   if(prefix==='invalid-auth')return {rows:invalidAuthRows,status:invalidAuthStatusEl,setStatus:setInvalidAuthStatus,render:renderInvalidAuthModal,clear:()=>invalidAuthSelected.clear()};
@@ -1487,40 +1477,6 @@ async function deleteWorkspaceDeactivatedRows(rows,confirmText,runningText){
     setWorkspaceDeactivatedStatus('删除失败：'+e.message,'bad');
   }finally{
     if(workspaceDeactivatedDeleting)setAuthDeleteBusy('workspace-deactivated',false);
-  }
-}
-async function releaseAutobanRows(rows,confirmText,runningText,scope){
-  rows=(rows||[]).filter(is429Autoban);
-  if(!rows.length){setAutobanReleaseStatus('没有可解除的 429 禁用账号。','warn');return}
-  const key=managementKey();
-  if(!key){showFallbackKeyInput();setAutobanReleaseStatus('请在页面顶部填写 CPA 管理密钥后重试。','warn');return}
-  if(!confirm(tr(confirmText))){return}
-  setAuthDeleteBusy('autoban-release',true);
-  setAuthDeleteProgress(autobanReleaseStatusEl,runningText,'',18);
-  try{
-    const body=scope==='all429'?{scope:'all429'}:{scope:'selected',items:rows.map(r=>({auth_id:firstText(r.auth_id),auth_index:firstText(r.auth_index),source:firstText(r.source),auth_file:firstText(r.auth_file)}))};
-    const res=await fetch(managementAutobanReleaseApi,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify(body)});
-    const response=await readResponseBody(res);
-    if(!res.ok){
-      if(res.status===401)rejectManagementKey(key);
-      throw new Error('HTTP '+res.status+' '+response);
-    }
-    let parsed={};
-    try{parsed=JSON.parse(response||'{}')}catch(e){}
-    setAuthDeleteProgress(autobanReleaseStatusEl,'解除成功，正在刷新统计...','ok',72);
-    autobanReleaseSelected.clear();
-    removeAutobansFromCurrentData(rows);
-    renderAutobanReleaseModal();
-    await load(true,true);
-    setAuthDeleteBusy('autoban-release',false);
-    renderAutobanReleaseModal();
-    setAutobanReleaseStatus('解除成功：'+fmt(parsed.released||0)+' 个，跳过 '+fmt(parsed.skipped||0)+' 个，未找到 '+fmt(parsed.not_found||0)+' 个。','ok');
-  }catch(e){
-    setAuthDeleteBusy('autoban-release',false);
-    renderAutobanReleaseModal();
-    setAutobanReleaseStatus('解除失败：'+e.message,'bad');
-  }finally{
-    if(autobanReleaseBusy)setAuthDeleteBusy('autoban-release',false);
   }
 }
 async function handleInvalidAuthOAuthLinkClick(e){
@@ -1880,10 +1836,11 @@ function providerPageHTML(name){
   return '<section data-page="'+id+'">'+
     '<div class="headline-metrics">'+
         '<div class="metric" style="--accent:var(--blue)"><div class="label">请求数</div><div class="value" id="'+id+'-requests">-</div><div class="sub" id="'+id+'-success">成功率 -</div></div>'+
-        '<div class="metric" style="--accent:var(--blue)"><div class="label">费用估算</div><div class="value" id="'+id+'-cost">-</div><div class="sub" id="'+id+'-cost-sub">按模型价格估算</div></div>'+
+        '<div class="metric" style="--accent:var(--blue)"><div class="label">已计价金额</div><div class="value" id="'+id+'-cost">-</div><div class="sub" id="'+id+'-cost-sub">按模型价格估算</div></div>'+
         '<div class="metric" style="--accent:var(--orange)"><div class="label">缓存 Token</div><div class="value" id="'+id+'-cache">-</div><div class="sub" id="'+id+'-cache-share">缓存率 -</div></div>'+
         '<div class="metric"><div class="label">成功率</div><div class="value" id="'+id+'-success-value">—</div></div>'+
     '</div>'+
+    '<details class="section pending-details" id="'+id+'-pending" hidden><summary></summary><div class="section-body"></div></details>'+
     '<section class="section" style="margin-top:8px" id="'+id+'-quota" hidden><h2><span>Codex 上游额度</span><span class="mini">来自上游响应，不是本地 Token 统计</span></h2><div class="section-body"><div class="cards" id="'+id+'-quota-windows"></div></div></section>'+
     '<section class="section extra-metrics"><h2>更多指标</h2><div class="cards section-body">'+
         '<div class="metric" style="--accent:var(--cyan)"><div class="label">总 Token</div><div class="value" id="'+id+'-total">-</div><div class="sub">当前 Provider</div></div>'+
@@ -1898,10 +1855,19 @@ function providerPageHTML(name){
     '<section class="section"><h2>Token 结构</h2><div class="section-body"><div class="mix" id="'+id+'-mix"></div></div></section>'+
     '<section class="section" style="margin-top:8px"><h2><span>供应商运营</span><button type="button" disabled id="'+id+'-edit-budget">编辑共享预算</button></h2><div class="section-body"><p class="muted" id="'+id+'-report-status" role="status"></p><div class="cards" id="'+id+'-report-cards"></div><h3>费用与用量趋势</h3><p class="muted" id="'+id+'-trend-range"></p><div class="scroll model-table-wrap" style="max-height:320px"><table><thead><tr><th>时间</th><th>请求</th><th>总 Token</th><th>估算费用</th><th>未定价 Token</th></tr></thead><tbody id="'+id+'-report-trend"></tbody></table></div></div></section>'+
     '<section class="section" style="margin-top:8px"><h2><span>模型排行</span><span class="mini">'+esc(name)+'</span></h2><div class="scroll model-table-wrap"><table><thead><tr><th>模型</th><th>Provider</th><th>请求</th><th>总 Token</th><th class="num">费用</th><th>基础单价 · 美元 / 百万 Token</th><th>性能</th><th>输入</th><th>输出</th><th>缓存</th><th>缓存率</th></tr></thead><tbody id="'+id+'-models"></tbody></table></div></section>'+
-    '<section class="section" style="margin-top:8px"><h2><span>最近请求</span><button type="button" id="'+id+'-recent-filter">全部请求 · 只看失败</button></h2><div class="scroll recent-table-wrap"><table><thead><tr><th>模型</th><th>耗时</th><th>Tokens</th><th>费用</th><th>详情</th></tr></thead><tbody id="'+id+'-recent"></tbody></table></div></section>'+
+    '<section class="section" style="margin-top:8px"><h2><span>最近请求</span><select aria-label="失败分类" id="'+id+'-failure-kind"><option value="">全部分类</option><option value="cancelled">客户端取消</option><option value="5xx">明确的上游 5xx</option><option value="unknown">失败状态未知</option><option value="legacy_599">旧 599 · 来源未区分</option><option value="after_first_token">首 Token 后失败</option></select><button type="button" id="'+id+'-recent-filter">全部请求 · 只看失败</button></h2><div class="scroll recent-table-wrap"><table><thead><tr><th>模型</th><th>耗时</th><th>Tokens</th><th>费用</th><th>详情</th></tr></thead><tbody id="'+id+'-recent"></tbody></table></div></section>'+
     '<div class="pager" id="'+id+'-report-pages"></div></section>';
 }
 const i18nEn={
+ '已计价金额':'Priced amount','预览回填':'Preview backfill','可回填请求':'Requests eligible for backfill','计价单价':'Unit rates',
+ '按上游计量单位':'Upstream measurement','计量名称':'Measurement name','上游单位':'Upstream unit','美元 / 单位':'USD per unit',
+ 'CPA 模型渠道':'CPA model channel','读取渠道模型':'Load channel models','渠道目录不可用，可手动输入模型':'Catalog unavailable. Enter a model ID manually.',
+ '客户端取消':'Client cancellation','失败状态未知':'Failure without status','旧 599 · 来源未区分':'Legacy 599 · origin unknown','首 Token 后失败':'Failure after first token',
+ '失败分类':'Failure category','全部分类':'All categories','明确的上游 5xx':'Reported upstream 5xx','无适用报价':'No applicable quote','缺少适用的分项费率':'Missing applicable rate',
+ '失败且缺计量，费用待确认':'Failed with missing usage; cost unknown','旧版估算缺价':'Unpriced legacy estimate','执行明细':'Execution details',
+ '客户端别名':'Client alias','路由模型':'Routed model','响应模型':'Response model','请求档位':'Requested tier','出站档位':'Outbound tier','响应档位':'Response tier',
+ '百万 Token':'million tokens','秒':'second','张':'image','字符':'character','笔请求':'requests','计量单位':'unit','所查价格目录':'Price catalog checked',
+
   '工作区':'Workspace','管理工具':'Management tools','更多指标':'More metrics','导航':'Navigation','供应商':'Providers',
   '在本机记住':'Remember on this device','忘记此设备':'Forget this device','密钥保存在此浏览器，同源页面脚本可读取':'Stored in this browser and accessible to same-origin scripts',
   '在本机记住':'Remember on this device','忘记此设备':'Forget this device',
@@ -2124,15 +2090,12 @@ const i18nEn={
   '429 次数':'429s',
   '限流/额度打满':'Rate limit / quota full',
   '免费额度耗尽 / 短期限流':'Free usage exhausted / temporary rate limit',
-  '自动禁用':'Auto ban',
   '不可用状态':'Unavailable states',
   '活跃账号':'Active accounts',
   '可识别账号':'Recognized accounts',
   '窗口 2 额度估算':'Window 2 quota estimate',
   '按账号额度快照估算':'Estimated from account quota snapshots',
   '按账号最近探测到的窗口 2 估算':'Estimated from each account\'s latest window 2 probe',
-  '额度触发':'Quota trigger',
-  '默认关闭':'Off by default',
   'Top 账号占比':'Top account share',
   'Token 集中度':'Token concentration',
   '429 最多':'Most 429s',
@@ -2188,7 +2151,6 @@ const i18nEn={
   '401 失效':'401 invalid',
   '403 拒绝':'403 forbidden',
   '402 工作区':'402 workspace',
-  '429 禁用':'429 banned',
   '429 状态':'429 states',
   '点击管理':'Manage',
   '点击处理':'Resolve',
@@ -2202,7 +2164,12 @@ const i18nEn={
   '已配置':'Configured',
   '管理 401 失效账号':'Manage 401 invalid accounts',
   '管理 402 工作区失效账号':'Manage 402 deactivated workspace accounts',
-  '管理 429 禁用账号':'Manage 429 banned accounts',
+  'CPA 冷却详情':'CPA cooldown details','CPA 冷却':'CPA cooldowns','冷却记录':'Cooldowns',
+  '查看 CPA 认证文件':'Open CPA credentials','凭证额度限制':'Credential quota','额度限制':'Quota limit',
+  '整个凭证':'Entire credential','计时到期，请刷新':'Timer expired. Refresh to check.',
+  '到期后由 CPA 重新判断可用性。':'CPA rechecks eligibility after the timer expires.',
+  '无法读取 CPA 冷却状态。':'CPA cooldown state unavailable.','当前没有冷却记录':'No active cooldowns',
+  '认证异常':'Credential errors','查看详情':'Details','状态未知':'Unknown',
   '关闭 401 管理':'Close 401 manager',
   '关闭 402 管理':'Close 402 manager',
   '关闭 429 管理':'Close 429 manager',
@@ -2242,20 +2209,19 @@ const i18nEn={
   '窗口 2 / 额度预估':'Window 2 / quota estimate',
   '最近':'Recent',
   '状态':'Status',
-  '自动禁用状态':'Auto-ban status',
+  '认证异常状态':'Credential status',
   'xAI 账号状态':'xAI account states',
   '401/403 更换认证后解除，免费额度耗尽按 24 小时恢复，普通 429 短期退避':'401/403 clear after credential replacement; free usage exhaustion recovers after 24 hours; ordinary 429 uses a short cooldown',
-  '429 按 reset_at 恢复，401 重新登录后解除':'429 recovers at reset_at; 401 clears after re-login',
-  '429 按 reset_at 恢复，401/402 处理认证文件后解除':'429 recovers at reset_at; 401/402 clear after credential handling',
-  '显示 0 / 0 个自动禁用账号':'Showing 0 / 0 auto-banned accounts',
-  '自动禁用每页数量':'Auto-bans per page',
-  '上一页自动禁用账号':'Previous auto-ban page',
-  '下一页自动禁用账号':'Next auto-ban page',
+  '401 / 402 / 403 认证异常，冷却由 CPA 管理':'401 / 402 / 403 credential errors. CPA handles cooldowns.',
+  '显示 0 / 0 个认证异常账号':'Showing 0 / 0 accounts with credential errors',
+  '认证异常每页数量':'Credential errors per page',
+  '上一页认证异常账号':'Previous credential error page',
+  '下一页认证异常账号':'Next credential error page',
   '窗口':'Window',
   '原因':'Reason',
-  '封禁时间':'Banned at',
+  '检测时间':'Banned at',
   '检测时间':'Detected at',
-  '解禁时间':'Release at',
+  '恢复条件':'Release at',
   '类型':'Type',
   '剩余':'Remaining',
   '最近请求':'Recent requests',
@@ -2282,14 +2248,14 @@ const i18nEn={
   '暂无其他 AI Provider':'No other AI providers',
   '暂无趋势数据':'No trend data',
   '没有匹配的账号。':'No matching accounts.',
-  '当前没有被自动禁用的 Codex 账号':'No Codex accounts are currently auto-banned.',
+  '当前没有认证异常的 Codex 账号':'No Codex credential errors.',
   '当前没有 xAI 异常账号':'No xAI accounts currently have an error state.',
   '当前没有 401 失效账号。':'No 401 invalid accounts.',
   '当前没有 402 工作区失效账号。':'No 402 deactivated workspace accounts.',
   '当前没有 429 禁用账号。':'No 429 banned accounts.',
   '正在刷新 401 账号...':'Refreshing 401 accounts...',
   '正在刷新 402 账号...':'Refreshing 402 accounts...',
-  '正在刷新 429 账号...':'Refreshing 429 accounts...',
+  '正在刷新账号状态...':'Refreshing account status...',
   '请在页面顶部填写 CPA 管理密钥后重试。':'Enter the CPA management key at the top and retry.',
   '没有可删除的认证文件。':'No credential files can be deleted.',
   '没有可处理的 401 账号。':'No actionable 401 accounts.',
@@ -2312,11 +2278,6 @@ const i18nEn={
   '删除成功，正在刷新统计...':'Deleted successfully, refreshing stats...',
   '删除成功，统计已刷新。':'Deleted successfully. Stats refreshed.',
   '删除失败：':'Delete failed: ',
-  '没有可解除的 429 禁用账号。':'No releasable 429 banned accounts.',
-  '确认解除选中的 429 禁用账号？':'Release the selected 429 banned accounts?',
-  '确认解除所有 429 禁用账号？':'Release all 429 banned accounts?',
-  '正在解除选中的 429 禁用账号...':'Releasing selected 429 banned accounts...',
-  '正在解除所有 429 禁用账号...':'Releasing all 429 banned accounts...',
   '解除成功，正在刷新统计...':'Release succeeded, refreshing stats...',
   '解除失败：':'Release failed: ',
   '未找到这个 401 账号。':'This 401 account was not found.',
@@ -2385,10 +2346,10 @@ const i18nEn={
   '成功':'success',
   '失败':'failed',
   '跳过':'skipped',
-  '默认关闭 · quota 查询不保证启动动态额度窗口':'Off by default · quota query does not guarantee starting a dynamic quota window',
   '显示':'Showing',
   '已加载':'loaded',
   '外部消耗':'External use',
+  '手动触发':'Manual trigger',
   '触发 OK':'Trigger OK',
   '触发跳过':'Trigger skipped',
   '触发失败':'Trigger failed',
@@ -2410,10 +2371,8 @@ const i18nEn={
   '缓存命中':'Cache hits',
   '流':'Stream',
   '推理':'Reasoning',
-  '当前没有 429 ban':'No active 429 bans',
-  '等待 reset_at 自动放回':'Waiting for reset_at release',
-  '429 等待 reset_at，401/402 需处理认证文件':'429 waits for reset_at; 401/402 need credential handling',
-  '当前没有自动禁用':'No active auto-bans',
+  '请检查认证文件':'Check authentication files',
+  '当前没有认证异常':'No credential errors',
   '已停止使用，替换或删除 json 后解除':'Stopped. Replace or delete the JSON to release.',
   '当前没有失效 json':'No invalid JSON credentials',
   '当前没有认证失效':'No invalid credentials',
@@ -2487,6 +2446,7 @@ const i18nEn={
   '缺少重置时间，无法估算':'No reset time; cannot estimate'
 };
 Object.assign(i18nEn,{'每百万 Token 基础单价：输入 / 输出':'Base USD per million tokens: input / output','缓存读取':'Cache read','暂无匹配单价':'No matched rate','缺少图像计价数据':'Image billing data unavailable','缺少语音计价数据':'Audio billing data unavailable','OpenAI 兼容':'OpenAI compatible','首页':'Home','历史用量':'Usage history','账号反代':'Account pools','AI 提供商':'AI providers','账号池':'pool','账号可用':'accounts available','全部可用':'All available','次失败':'failed','次请求':'requests','本期暂无请求':'No requests in this period','无失败请求':'No failed requests','已停用':'Disabled','等待加载':'Awaiting registration','状态未知':'Unknown status','系统提示':'System notices','没有匹配的账号文件':'No matching credential files','账号文件清单读取不完整':'Credential inventory incomplete','接入点配置读取不完整':'Endpoint configuration incomplete','无法读取宿主状态，账号可用数待确认':'Host status unavailable; availability unconfirmed','数据库恢复后，较早的用量和预算可能不完整':'Database recovered; earlier usage and budgets may be incomplete','尚未发现账号文件或 AI 接入点。可在 CPA 的认证文件或 AI 提供商页面添加。':'No account files or AI endpoints found. Add one in CPA under Auth Files or AI Providers.'});
+Object.assign(i18nEn,{'宿主会话':'Host session','上游错误码':'Upstream error code','本页同一会话使用多个凭据':'Session seen on multiple credentials on this page'});
 const translatedPhrases=Object.entries(i18nEn).sort((left,right)=>right[0].length-left[0].length);
 function tr(text){
   const source=String(text??'');
@@ -2502,7 +2462,7 @@ function tr(text){
 	['处理完成：','Complete: '],['已删除 ','deleted '],['，原本不存在 ',', already absent '],['，替换文件已保留 ',', replacement kept '],['，临时禁用 ',', temporarily disabled '],['，已经解除 ',', already resolved '],['，不可处理 ',', unprocessable '],['，失败 ',', failed '],
     ['占比 ','share '],['覆盖 ','Covers '],[' 个 xAI 401 失效账号',' xAI accounts with invalid credentials'],[' 个 xAI 403 权限拒绝账号',' xAI accounts with permission denials'],
     [' 个 xAI 429 等待恢复账号',' xAI accounts waiting for 429 recovery'],[' 个 xAI 异常账号',' xAI accounts with errors'],
-    [' 个自动禁用账号',' auto-banned accounts'],[' 个接入点',' endpoints'],[' 个账号',' accounts'],['总额 ','total '],['模式 ','mode '],
+    [' 个认证异常账号',' accounts with credential errors'],[' 个接入点',' endpoints'],[' 个账号',' accounts'],['总额 ','total '],['模式 ','mode '],
     ['成功 ','success '],['失败 ','failed '],['跳过','skipped'],['最近 ','Recent '],
     ['显示 ','Showing '],['，已加载 ',', loaded '],['已加载 ','loaded '],
     ['外部消耗 ','external use '],['本地 ','local '],['输入 ','input '],['输出 ','output '],
@@ -2636,7 +2596,6 @@ function resetText(ts){if(!ts)return '未捕获重置时间'; const n=Number(ts)
 function duration(sec){sec=Math.max(0,Number(sec||0)); const d=Math.floor(sec/86400), h=Math.floor(sec%86400/3600), m=Math.floor(sec%3600/60); return d?d+'天 '+h+'小时':h?h+'小时 '+m+'分':m+'分'}
 function isInvalidAuthBan(r){const w=String(r&&r.window||'').toLowerCase();const code=Number(r&&r.last_status_code);return w==='401'||w==='403'||code===401||code===403}
 function isWorkspaceDeactivatedBan(r){return String(r&&r.window||'').toLowerCase()==='402'||Number(r&&r.last_status_code)===402}
-function is429Autoban(r){const w=String(r&&r.window||'').toLowerCase();const code=Number(r&&r.last_status_code);if(w==='401'||w==='402'||w==='403'||code===401||code===402||code===403)return false;return code===429||['429','5h','primary','7d','week','secondary'].includes(w)}
 function isPermanentAuthBan(r){return isInvalidAuthBan(r)||isWorkspaceDeactivatedBan(r)}
 function autobanResetText(r){return isWorkspaceDeactivatedBan(r)?'删除或替换认证文件后解除':isInvalidAuthBan(r)?'重新登录后解除':(r.reset_at_text||'-')}
 function autobanRemainingText(r){return isPermanentAuthBan(r)?'需处理':duration(r.seconds_remaining)}
@@ -2661,7 +2620,10 @@ function perfCell(r,compactRow=false){
   return '<span class="metric-stack" title="'+esc(title)+'"><b class="'+tone+'">'+fmtLatencyMs(r.avg_latency_ms)+'</b><span>首包 '+fmtLatencyMs(r.avg_ttft_ms)+'</span><span>'+avgThroughput(r.output_tokens_per_second)+'</span></span>';
 }
 function tierText(v){v=String(v||'').trim(); if(!v)return ''; const lower=v.toLowerCase(); if(lower==='default'||lower==='standard')return ''; if(lower==='priority')return '优先'; if(lower==='flex')return '弹性'; return v}
-function requestStatusText(r){const code=Number(r.status_code||0)||((r.failed||false)?599:200); return (r.failed?('失败 '+code):('HTTP '+code))}
+function requestStatusText(r){
+ const labels={cancelled:'客户端取消',unknown:'失败状态未知',legacy_599:'旧 599 · 来源未区分'};
+ return [labels[r.failure_category]?tr(labels[r.failure_category]):(r.failed?tr('失败')+' '+(r.status_code||'—'):'HTTP '+(r.status_code||200)),r.execution?.after_first_token?tr('首 Token 后失败'):''].filter(Boolean).join(' · ');
+}
 function summaryWindowCacheKey(win){return String(win||'24h')+'|2000'}
 function showCachedSummaryForWindow(win){
   if(activePage==='overview'||homePool())return false;
@@ -2700,7 +2662,9 @@ async function load(forceRefresh=false,syncRefresh=false,options={}){
   if(key)safeStorageSet(safeSessionStorage(),'cpa_token_usage_key',key);
   const st=document.getElementById('status'); st.textContent=lastData&&options.keepExisting?tr('正在更新当前窗口...'):tr('加载中...');
   try{
-    const data=await fetchSummary(win,key,forceRefresh,syncRefresh,controller.signal);
+    const [data,cooldowns]=await Promise.all([fetchSummary(win,key,forceRefresh,syncRefresh,controller.signal),
+      activePage==='codex'?readCPACooldowns(key,controller.signal):null]);
+    if(activePage==='codex')data.cooldowns=cooldowns;
     if(controller!==summaryAbortController||keyEl.value!==key)return;
     if(rememberKeyEl.checked)safeStorageSet(safeLocalStorage(),deviceKey,key);
     if(activePage==='overview'||homePool()){
@@ -2730,6 +2694,52 @@ async function fetchSummary(win,key,forceRefresh=false,syncRefresh=false,signal=
   }
   const data=await res.json(); data._source='management'; return data;
 }
+// Keep the host's live timers separate from cached usage and invalid credentials.
+async function readCPACooldowns(key,signal){
+  try{
+    const res=await fetch(managementAuthFilesApi,{headers:{Authorization:'Bearer '+key,Accept:'application/json'},cache:'no-store',signal});
+    if(!res.ok)return null;
+    const {files}=await res.json();
+    if(!Array.isArray(files))return null;
+    const rows=[];
+    for(const f of files){
+      if(String(f.provider||f.type).toLowerCase()!=='codex'||f.account_type==='api_key')continue;
+      if(!Array.isArray(f.cooldowns))return null;
+      for(const c of f.cooldowns){
+        const until=Date.parse(c.retry_at);
+        if(!(until>Date.now()))continue;
+        rows.push({id:firstText(f.auth_index,f.id,f.name),name:firstText(f.name,f.auth_index,f.id,'—'),scope:c.scope,model:c.model_key,reason:c.reason,status:c.http_status,until});
+      }
+    }
+    return rows.sort((a,b)=>a.until-b.until);
+  }catch(e){if(signal?.aborted)throw e;return null}
+}
+function renderCPACooldowns(page){
+  const known=Array.isArray(lastData?.cooldowns);
+  const link='<a href="/management.html#/auth-files" target="_blank" rel="noopener">'+tr('查看 CPA 认证文件')+' ↗</a>';
+  document.getElementById('autoban-release-summary').textContent=known?tr('冷却记录')+' · '+page.rows.length:'—';
+  setAutobanReleaseStatus(known?'到期后由 CPA 重新判断可用性。':'无法读取 CPA 冷却状态。',known?'':'warn');
+  const reasons={credential_quota:tr('凭证额度限制'),quota:tr('额度限制')};
+  document.getElementById('autoban-release-list').innerHTML=page.pageRows.map(r=>{
+    const scope=r.scope==='credential'?tr('整个凭证'):firstText(r.model,tr('模型'));
+    const reason=[r.status? 'HTTP '+r.status:'',Object.hasOwn(reasons,r.reason)?reasons[r.reason]:r.reason||'—'].filter(Boolean).join(' · ');
+    return '<div class="native-cooldown"><div><b>'+esc(r.name)+'</b><span>'+esc(scope)+' · '+esc(reason)+'</span></div>'+
+      '<div><b data-retry-at="'+r.until+'"></b><span>'+esc(new Date(r.until).toLocaleString())+'</span></div></div>';
+  }).join('')+(known&&!page.rows.length?'<div class="invalid-auth-empty">'+tr('当前没有冷却记录')+'</div>':'')+'<div class="invalid-auth-empty">'+link+'</div>';
+  updateCooldownTimers();
+}
+let cooldownTimer;
+function updateCooldownTimers(){
+  clearTimeout(cooldownTimer);
+  if(autobanReleaseModal.hidden||isXAIPool())return;
+  let live=false;
+  for(const el of autobanReleaseModal.querySelectorAll('[data-retry-at]')){
+    const s=Math.ceil((Number(el.dataset.retryAt)-Date.now())/1000);
+    if(s>0)live=true;
+    el.textContent=s>0?[Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(n=>String(n).padStart(2,'0')).join(':'):tr('计时到期，请刷新');
+  }
+  if(live)cooldownTimer=setTimeout(updateCooldownTimers,1000);
+}
 function isXAIPool(){return activePage==='xai'}
 function xaiStateLabel(state){return state==='unauthorized'?'401 失效':state==='forbidden'?'403 拒绝':state==='free_usage_exhausted'?'免费额度耗尽':state==='rate_limited'?'短期限流':state||'-'}
 function isClaudePool(){return activePage==='claude'}
@@ -2753,7 +2763,7 @@ function poolAccounts(data,name){return (name==='xai'?data.xai_accounts:name==='
 function poolData(source){
   const data=source||lastData||{};
   if(isClaudePool())return {totals:data.claude_totals||{},accounts:claudePoolAccounts(data.claude_accounts),models:data.claude_models||[],trend:data.claude_trend||[],recent:data.claude_recent||[],autobans:[],provider:'claude'};
-  if(!isXAIPool())return {totals:data.totals||{},accounts:data.accounts||[],models:data.models||[],trend:data.trend||[],recent:data.recent||[],autobans:data.autobans||[],forbidden_auths:data.forbidden_auths||[],quota_trigger:data.quota_trigger||{},provider:'codex'};
+  if(!isXAIPool())return {totals:data.totals||{},accounts:data.accounts||[],models:data.models||[],trend:data.trend||[],recent:data.recent||[],autobans:data.autobans||[],forbidden_auths:data.forbidden_auths||[],provider:'codex'};
   const states=(data.xai_states||[]).map(r=>Object.assign({},r,{window:xaiStateLabel(r.state),banned_at_text:r.observed_at_text,reset_at_text:r.reset_at_text}));
   return {totals:data.xai_totals||{},accounts:data.xai_accounts||[],models:data.xai_models||[],trend:data.xai_trend||[],recent:data.xai_recent||[],autobans:states,provider:'xai'};
 }
@@ -2871,9 +2881,6 @@ function renderPoolPage(source){
   document.getElementById('m-7d-remaining').textContent=quotaValue(t.secondary_quota_remaining_estimate);
   document.getElementById('m-7d-remaining-sub').textContent=(t.secondary_quota_estimated_accounts||0)>0?'覆盖 '+fmt(t.secondary_quota_estimated_accounts)+' 个账号 · 总额 '+quotaValue(t.secondary_quota_total_estimate):'等待窗口 2 额度快照';
   }
-  const qt=(source&&source.quota_trigger)||{};
-  document.getElementById('m-trigger').textContent=qt.enabled?(qt.running?'运行中':'已开启'):'已关闭';
-  document.getElementById('m-trigger-sub').textContent=qt.enabled?('模式 '+(qt.mode||'quota')+' · '+(qt.interval_minutes||10)+'m · 成功 '+fmt(qt.last_success||0)+' / 失败 '+fmt(qt.last_failed||0)+' / 跳过 '+fmt(qt.last_skipped||0)):'默认关闭 · quota 查询不保证启动动态额度窗口';
   const top=data.accounts[0]?.total_tokens||0;
   document.getElementById('m-topshare').textContent=pct(ratio(top,total));
   document.getElementById('m-latency').textContent=fmtLatencyMs(t.avg_latency_ms);
@@ -2893,19 +2900,18 @@ function renderPoolLabels(data){
   const xai=data.provider==='xai', claude=data.provider==='claude';
   document.getElementById('m-total-sub').textContent=claude?'Claude 账号池合计':xai?'xAI 账号池合计':'Codex 账号池合计';
   document.getElementById('m-429-sub').textContent=xai?'免费额度耗尽 / 短期限流':'限流/额度打满';
-  document.getElementById('m-bans-label').textContent=xai?'不可用状态':'自动禁用';
-  document.getElementById('m-bans-sub').textContent=xai?'401 / 403 / xAI 429':'Codex 429 Auto Ban';
+  document.getElementById('m-bans-label').textContent=xai?'不可用状态':'认证异常';
+  document.getElementById('m-bans-sub').textContent=xai?'401 / 403 / xAI 429':'401 / 402 / 403';
   document.getElementById('m-bans').closest('.metric').hidden=claude;
   document.getElementById('m-quota-card').hidden=xai;
   document.getElementById('m-quota-card').querySelector('.label').textContent=claude?'7 天额度估算':'窗口 2 额度估算';
-  document.getElementById('m-trigger-card').hidden=xai||claude;
   const modelMini=document.getElementById('models').closest('.section').querySelector('.mini'); if(modelMini)modelMini.textContent=claude?'仅 Claude 账号池':xai?'仅 xAI 账号池':'仅 Codex 账号池';
   const recentMini=document.getElementById('recent').closest('.section').querySelector('.mini'); if(recentMini)recentMini.textContent=claude?'Claude 最近 30 条':xai?'xAI 最近 30 条':'Codex 最近 30 条';
   const stateSection=document.getElementById('autobans').closest('.section');
   stateSection.hidden=claude;
   const stateTitle=stateSection.querySelector('h2 span:first-child'); const stateMini=stateSection.querySelector('h2 .mini');
-  if(stateTitle)stateTitle.textContent=xai?'xAI 账号状态':'自动禁用状态';
-  if(stateMini)stateMini.textContent=xai?'401/403 更换认证后解除，免费额度耗尽按 24 小时恢复，普通 429 短期退避':'429 按 reset_at 恢复，401/402 处理认证文件后解除';
+  if(stateTitle)stateTitle.textContent=xai?'xAI 账号状态':'认证异常状态';
+  if(stateMini)stateMini.textContent=xai?'401/403 更换认证后解除，免费额度耗尽按 24 小时恢复，普通 429 短期退避':'401 / 402 / 403 认证异常，冷却由 CPA 管理';
   const accountHeads=document.querySelectorAll('.account-table thead th');
   if(accountHeads[6])accountHeads[6].textContent=claude?'5 小时':xai?'错误状态':'窗口 1';
   if(accountHeads[7])accountHeads[7].textContent=claude?'7 天 / 额度预估':xai?'恢复时间':'窗口 2 / 额度预估';
@@ -2917,7 +2923,7 @@ function renderPoolLabels(data){
 	document.getElementById('autoban-release-card').disabled=false;
   document.getElementById('invalid-auth-card').querySelector('span').textContent=xai?'401 失效':'401 失效';
   document.getElementById('workspace-deactivated-card').querySelector('span').textContent=xai?'403 拒绝':'402 工作区';
-  document.getElementById('autoban-release-card').querySelector('span').textContent=xai?'429 状态':'429 禁用';
+  document.getElementById('autoban-release-card').querySelector('span').textContent=xai?'429 状态':'CPA 冷却';
   ['invalid-auth-card','workspace-deactivated-card','autoban-release-card'].forEach(id=>{document.getElementById(id).hidden=claude});
   document.getElementById('account-external-use').parentElement.hidden=xai||claude;
   document.getElementById('account-trigger-failed').parentElement.hidden=xai||claude;
@@ -3028,7 +3034,7 @@ async function loadActiveProviderReport(force=false){
   const controller=new AbortController();
   state.controller=controller;
   setProviderReportStatus(state,'正在加载供应商报表...');
-  const params=new URLSearchParams({provider:state.provider,window:state.window,model_page:state.modelPage,recent_page:state.recentPage,recent_status:failedReportProvider===state.provider?'failed':'all'});
+  const params=new URLSearchParams({provider:state.provider,window:state.window,model_page:state.modelPage,recent_page:state.recentPage,recent_status:state.category||(failedReportProvider===state.provider?'failed':'all')});
   if(!historicalDetail)params.set('view','module');
   try{
     const response=await fetch(providerReportApi+'?'+params,{headers:{Authorization:'Bearer '+managementKey(),Accept:'application/json'},signal:controller.signal});
@@ -3064,14 +3070,30 @@ function renderProviderReport(state){
   if(lastData)renderSingleProviderPage(lastData,state.provider);
   const toggle=document.getElementById(id+'-recent-filter');
   toggle.textContent=tr(failedReportProvider===state.provider?'仅失败 · 显示全部':'全部请求 · 只看失败');
-  toggle.onclick=()=>{failedReportProvider=failedReportProvider===state.provider?'':state.provider;state.recentPage=1;loadActiveProviderReport(true)};
+  toggle.onclick=()=>{state.category='';failedReportProvider=failedReportProvider===state.provider?'':state.provider;state.recentPage=1;loadActiveProviderReport(true)};
+  const kind=document.getElementById(id+'-failure-kind');
+  kind.value=state.category||'';
+  kind.onchange=()=>{state.category=kind.value;failedReportProvider=kind.value?state.provider:'';state.recentPage=1;loadActiveProviderReport(true)};
+  const pending=document.getElementById(id+'-pending'),totals=report.totals;
+  document.getElementById(id+'-cost').textContent=money(totals.cost_usd-totals.legacy_usd);
+  document.getElementById(id+'-cost-sub').textContent=tr('旧版估算')+' '+money(totals.legacy_usd||0);
+  pending.hidden=!totals.pending_requests;
+  pending.querySelector('summary').textContent=fmt(totals.pending_requests)+' '+tr('笔待计价')+' · '+fmt(totals.unpriced_tokens)+' Token';
+  const reasons={no_quote:'无适用报价',incomplete_rate:'缺少适用的分项费率',failed_missing_usage:'失败且缺计量，费用待确认',missing_usage:'缺少计量数据',legacy_pending:'旧版估算缺价'};
+  const groups=(report.pending||[]).map(g=>{
+   const label=tr(reasons[g.reason]||g.reason);
+   return '<li><button class="rate-link" type="button" data-focus="'+esc(JSON.stringify(['pending',state.provider,g.model,g.reason]))+'" data-model="'+esc(g.model)+'" data-endpoint="'+esc(state.provider)+'" data-status="'+esc(label)+'">'+esc(g.model)+'</button> · '+esc(label)+' · '+fmt(g.requests)+' '+esc(tr('笔请求'))+' · '+fmt(g.tokens)+' Token</li>';
+  }).join('');
+  const detail=pending.querySelector('.section-body');
+  const markup='<p>'+esc(tr('所查价格目录'))+' · '+esc(report.catalog==='custom'?tr('自定义价格目录'):report.catalog)+' · '+esc(tr('最近检查'))+' '+esc(rateDate(report.last_price_check))+'</p><ul>'+groups+'</ul>';
+  if(detail.innerHTML!==markup)detail.innerHTML=markup;
   const budget=report.budget||{};
   const budgetLabels={not_configured:'未设置预算',invalid_config:'预算配置无效',warning:'接近预算',over:'达到或超过预算',under:'预算内',incomplete:'估算不完整'};
   const budgetText=budget.limit_usd>0?money(budget.cost_usd)+' / '+money(budget.limit_usd):tr(budgetLabels[budget.status]);
   const details=[budget.month,money(budget.cost_usd-budget.legacy_usd)+' '+tr('已计价'),money(budget.legacy_usd||0)+' '+tr('旧版估算'),fmt(budget.pending_requests)+' '+tr('笔待计价'),budget.limit_usd>0?tr(budgetLabels[budget.status]):'',budget.unpriced_tokens>0&&budget.status!=='incomplete'?tr('估算不完整'):'',tr('仅估算，不是实际上游账单')].filter(Boolean).join(' · ');
   const card=(label,value,detail='',tone='')=>'<div class="metric"><div class="label">'+esc(label)+'</div><div class="value '+tone+'">'+esc(value)+'</div><div class="sub">'+esc(detail)+'</div></div>';
-  const statusLabels={ok:'成功','401':'HTTP 401','402':'HTTP 402','403':'HTTP 403','429':'HTTP 429','5xx':'HTTP 5xx',other:'其他状态'};
-  document.getElementById(id+'-report-cards').innerHTML=card(tr('共享月预算'),budgetText,details,budget.status==='over'?'bad':budget.status==='warning'?'warn':'')+Object.keys(statusLabels).map(status=>card(tr(statusLabels[status]),fmt((report.statuses||{})[status]))).join('');
+  const statusLabels={ok:'成功','401':'HTTP 401','402':'HTTP 402','403':'HTTP 403','429':'HTTP 429','5xx':'HTTP 5xx',cancelled:'客户端取消',unknown:'失败状态未知',legacy_599:'旧 599 · 来源未区分',other:'其他状态'};
+  document.getElementById(id+'-report-cards').innerHTML=card(tr('共享月预算'),budgetText,details,budget.status==='over'?'bad':budget.status==='warning'?'warn':'')+Object.keys(statusLabels).filter(s=>!['cancelled','unknown','legacy_599'].includes(s)||report.statuses[s]>0).map(status=>card(tr(statusLabels[status]),fmt((report.statuses||{})[status]))).join('');
   document.getElementById(id+'-trend-range').textContent=[report.trend_start,report.trend_end].filter(Boolean).join(' — ')+(report.trend_truncated?' · '+tr('仅显示最近 240 个时间桶，全期总计见上方'):'');
   document.getElementById(id+'-report-trend').innerHTML=(report.trend||[]).slice().reverse().map(point=>'<tr><td>'+esc(point.bucket)+'</td><td>'+fmt(point.requests)+'</td><td>'+compact(point.total_tokens)+'</td><td>'+esc(money(point.cost_usd))+'</td><td>'+compact(point.unpriced_tokens)+'</td></tr>').join('')||'<tr><td colspan="5">'+esc(tr('暂无趋势数据'))+'</td></tr>';
   renderModels(id+'-models',report.models||[]);
@@ -3201,7 +3223,8 @@ function renderAccounts(){
   const allWorkspaceRows=workspaceDeactivatedRows();
   const invalidCount=allInvalidRows.length;
   const workspaceDeactivatedCount=allWorkspaceRows.length;
-  const active429Count=autobanReleaseRows().length;
+  const cooldownRows=autobanReleaseRows();
+  const active429Count=isXAIPool()?cooldownRows.length:new Set(cooldownRows.map(r=>r.id)).size;
   const triggerFailed=rows.filter(r=>r.quota_trigger_status&&r.quota_trigger_status!=='success'&&r.quota_trigger_status!=='skipped').length;
   const riskCount=rows.filter(r=>findBan(r)||r.invalid_auth||r.workspace_deactivated||r.xai_state||r.external_use_suspected||r.disabled||r.expired||r.waiting_runtime_load||triggerRisk(r)||maxQuota(r)>=90||((r.requests||0)>0&&successRate(r)<80)).length;
   const quotaHot=[...rows].sort((a,b)=>maxQuota(b)-maxQuota(a))[0];
@@ -3224,11 +3247,13 @@ function renderAccounts(){
   workspaceCard.classList.toggle('has-invalid',workspaceDeactivatedCount>0);
   workspaceCard.title=isXAIPool()?(workspaceDeactivatedCount+' 个 xAI 403 权限拒绝账号'):(workspaceDeactivatedCount?('点击管理 '+workspaceDeactivatedCount+' 个 402 工作区失效账号'):'当前没有 402 工作区失效账号，点击查看');
   document.getElementById('account-workspace-deactivated-hint').textContent=isXAIPool()?(workspaceDeactivatedCount?tr('已停用'):tr('无 403')):(workspaceDeactivatedCount?tr('点击处理'):tr('无 402'));
-  document.getElementById('account-429-bans').textContent=fmt(active429Count);
+  const cooldownKnown=isXAIPool()||Array.isArray(lastData?.cooldowns);
+  document.getElementById('account-429-bans').textContent=cooldownKnown?fmt(active429Count):'—';
   const autobanCard=document.getElementById('autoban-release-card');
   autobanCard.classList.toggle('has-invalid',active429Count>0);
-  autobanCard.title=isXAIPool()?(active429Count+' 个 xAI 429 等待恢复账号'):(active429Count?('点击解除 '+active429Count+' 个 429 禁用账号'):'当前没有 429 禁用账号，点击查看');
-  document.getElementById('account-429-bans-hint').textContent=isXAIPool()?(active429Count?tr('自动恢复'):tr('无 429')):(active429Count?tr('点击解除'):tr('无 429'));
+  autobanCard.setAttribute('aria-label',tr(isXAIPool()?'xAI 429 状态':'CPA 冷却详情'));
+  autobanCard.title=isXAIPool()?(active429Count+' 个 xAI 429 等待恢复账号'):tr('CPA 冷却详情');
+  document.getElementById('account-429-bans-hint').textContent=isXAIPool()?(active429Count?tr('自动恢复'):tr('无 429')):tr(cooldownKnown?'查看详情':'状态未知');
   document.getElementById('account-external-use').textContent=fmt(externalCount);
   document.getElementById('account-trigger-failed').textContent=fmt(triggerFailed);
   document.getElementById('account-quota-hot').textContent=quotaHot?accountName(quotaHot)+' · '+pct(maxQuota(quotaHot)):'-';
@@ -3252,8 +3277,7 @@ function accountStatus(r){
   if(r.xai_state)return '<span class="status-pill danger" title="'+esc(r.xai_state_reason||xaiStateLabel(r.xai_state))+'">'+esc(xaiStateLabel(r.xai_state))+'</span>';
   if(r.invalid_auth){const forbidden=Number(r.invalid_auth_status_code)===403;return '<span class="status-pill danger" title="'+esc(r.invalid_auth_reason||(forbidden?'403 forbidden':'401 unauthorized'))+'">'+(forbidden?'403 拒绝':'401 失效')+'</span>'}
   if(r.workspace_deactivated)return '<span class="status-pill danger" title="'+esc(r.workspace_deactivated_reason||'402 deactivated_workspace')+'">402 工作区</span>';
-  if(ban)return '<span class="status-pill danger">自动禁用</span>';
-	if(r.protection_token_demoted)return '<span class="status-pill warn" title="5 分钟 Token 已超过保护阈值，当前排在候选末尾。">Token 降级</span>';
+  if(ban)return '<span class="status-pill danger">'+tr(isXAIPool()?'不可用状态':'认证异常')+'</span>';
   if(r.external_use_suspected)return '<span class="status-pill danger" title="'+esc(r.external_use_reason||'quota 上升但本地无明显使用')+'">疑似外部消耗</span>';
   if(triggerRisk(r))return '<span class="status-pill warn" title="'+esc(r.quota_trigger_error||'quota trigger failed')+'">触发异常</span>';
   if(r.disabled)return '<span class="status-pill warn">已禁用</span>';
@@ -3294,8 +3318,6 @@ function accountIdentityCell(r){
   if(r.plan_type)badges.push('<span class="pill">'+esc(r.plan_type)+'</span>');
 	if(isXAIPool()&&r.xai_tier){const tier=String(r.xai_tier).toLowerCase();const label=tier==='heavy'?'Heavy':tier==='super'?'Super':'Free';const detail=[r.xai_tier_source,r.xai_tier_detail].filter(Boolean).join(' · ');badges.push('<span class="pill tier-'+esc(tier)+'" title="'+esc(tr('识别来源')+': '+detail)+'">'+label+'</span>')}
 	if(r.xai_state)badges.push('<span class="pill danger" title="'+esc(r.xai_state_reason||'')+'">'+esc(xaiStateLabel(r.xai_state))+'</span>');
-	if(r.protection_concurrency_limit)badges.push('<span class="pill">在途 '+fmt(r.protection_in_flight||0)+' / '+fmt(r.protection_concurrency_limit)+'</span>');
-	if(r.protection_token_limit)badges.push('<span class="pill'+(r.protection_token_demoted?' danger':'')+'">5m '+compact(r.protection_window_tokens||0)+' / '+compact(r.protection_token_limit)+'</span>');
 	if(r.configured)badges.push('<span class="pill">已配置</span>');
 	if(r.waiting_runtime_load)badges.push('<span class="pill warn" title="认证文件存在，但 CPA 尚未将其加载到运行时账号池。">等待 CPA 加载</span>');
 	if(r.invalid_auth){const forbidden=Number(r.invalid_auth_status_code)===403;badges.push('<span class="pill danger" title="'+esc(r.invalid_auth_at||'')+'">'+(forbidden?'403 拒绝':'401 失效')+'</span>')}
@@ -3315,7 +3337,7 @@ function triggerBadge(r){
   const status=r.quota_trigger_status||'';
   const tone=status==='success'?'ok':status==='skipped'?'warn':'danger';
   const text=status==='success'?'触发 OK':status==='skipped'?'触发跳过':'触发失败';
-  const detail=(r.quota_trigger_mode||'probe')+' · '+(r.quota_trigger_last_at||'-')+(r.quota_trigger_http_status?' · HTTP '+r.quota_trigger_http_status:'')+(r.quota_trigger_error?' · '+r.quota_trigger_error:'');
+  const detail=tr('手动触发')+' · '+(r.quota_trigger_last_at||'-')+(r.quota_trigger_http_status?' · HTTP '+r.quota_trigger_http_status:'')+(r.quota_trigger_error?' · '+r.quota_trigger_error:'');
   return '<span class="pill '+tone+'" title="'+esc(detail)+'">'+text+'</span>';
 }
 function firstText(){for(const v of arguments){if(v!==undefined&&v!==null&&String(v).trim())return String(v)}return ''}
@@ -3411,11 +3433,9 @@ function renderInsights(data){
   }
   const forbiddenRows=(data.forbidden_auths||[]).map(row=>Object.assign({},accounts.find(account=>sameStableAuthIdentity(row,account))||{},row));
   const top=accounts[0]; const quota=[...accounts].sort((a,b)=>maxQuota(b)-maxQuota(a))[0]; const lowCache=[...accounts].filter(r=>(r.input_tokens||0)>0).sort((a,b)=>cacheRate(a)-cacheRate(b))[0]; const noisy=[...accounts].sort((a,b)=>(b.rate_limited||0)-(a.rate_limited||0))[0]; const external=[...accounts].filter(r=>r.external_use_suspected).sort((a,b)=>(b.external_use_delta_percent||0)-(a.external_use_delta_percent||0))[0]; const invalid=[...accounts].filter(r=>r.invalid_auth&&is401InvalidAuthRow(r))[0]; const forbidden=forbiddenRows[0]||[...accounts].filter(r=>r.invalid_auth&&Number(r.invalid_auth_status_code)===403)[0]; const workspace=[...accounts].filter(r=>r.workspace_deactivated)[0];
-  const qt=data.quota_trigger||{}; const triggerLine=qt.enabled?('最近 '+fmt(qt.last_success||0)+' 成功 / '+fmt(qt.last_failed||0)+' 失败 / '+fmt(qt.last_skipped||0)+' 跳过'):'默认关闭';
   const items=[
     ['Token 集中度',top?accountName(top):'-',top?'Top 占 '+pct(ratio(top.total_tokens,total)):'暂无账号',ratio(top?.total_tokens||0,total)>50?'tone-orange':''],
-    ['额度触发',qt.enabled?((qt.mode||'probe')+' · '+(qt.interval_minutes||10)+'m'):'已关闭',triggerLine,qt.last_failed?'tone-orange':qt.enabled?'tone-green':''],
-    ['自动禁用',fmt(bans.length)+' 个账号',bans.length?'429 等待 reset_at，401/402 需处理认证文件':'当前没有自动禁用',bans.length?'tone-red':'tone-green'],
+    ['认证异常',fmt(bans.length)+' 个账号',bans.length?'请检查认证文件':'当前没有认证异常',bans.length?'tone-red':'tone-green'],
     ['401 失效',invalid?accountName(invalid):'0 个账号',invalid?'已停止使用，替换或删除 json 后解除':'当前没有失效 json',invalid?'tone-red':'tone-green'],
     ['403 拒绝',forbidden?accountName(forbidden):'0 个账号',forbidden?'权限被拒绝，需检查账号权限或认证':'当前没有权限拒绝',forbidden?'tone-red':'tone-green'],
     ['402 工作区',workspace?accountName(workspace):'0 个账号',workspace?'Team 工作区失效，删除或替换 json 后解除':'当前没有工作区失效',workspace?'tone-orange':'tone-green'],
@@ -3442,15 +3462,15 @@ function renderAutobans(rows){
   autobanPage=Math.max(1,Math.min(autobanPage,pages));
   const start=(autobanPage-1)*autobanPageSize;
   const pageRows=rows.slice(start,start+autobanPageSize);
-  document.getElementById('autoban-scope').textContent='显示 '+(rows.length?start+1:0)+'-'+Math.min(start+pageRows.length,rows.length)+' / '+rows.length+(isXAIPool()?' 个 xAI 异常账号':' 个自动禁用账号');
+  document.getElementById('autoban-scope').textContent='显示 '+(rows.length?start+1:0)+'-'+Math.min(start+pageRows.length,rows.length)+' / '+rows.length+(isXAIPool()?' 个 xAI 异常账号':' 个认证异常账号');
   document.getElementById('autoban-page-label').textContent=autobanPage+' / '+pages;
   document.getElementById('autoban-prev').disabled=autobanPage<=1;
   document.getElementById('autoban-next').disabled=autobanPage>=pages;
-  const heads=document.getElementById('autobans').closest('table').querySelectorAll('thead th'); if(heads[4])heads[4].textContent=isXAIPool()?'检测时间':'封禁时间'; if(heads[5])heads[5].textContent=isXAIPool()?'恢复时间':'解禁时间'; if(heads[7])heads[7].textContent=isXAIPool()?'HTTP':'窗口 1'; if(heads[8])heads[8].textContent=isXAIPool()?'类型':'窗口 2';
+  const heads=document.getElementById('autobans').closest('table').querySelectorAll('thead th'); if(heads[4])heads[4].textContent=isXAIPool()?'检测时间':'检测时间'; if(heads[5])heads[5].textContent=isXAIPool()?'恢复时间':'恢复条件'; if(heads[7])heads[7].textContent=isXAIPool()?'HTTP':'窗口 1'; if(heads[8])heads[8].textContent=isXAIPool()?'类型':'窗口 2';
   document.getElementById('autobans').innerHTML=pageRows.map(r=>'<tr>'+
     td(esc(r.source||r.auth_id||'-'))+td(esc(r.auth_index||'-'))+td(esc(r.window||'-'))+td(esc(r.reason||'-'))+
     td(esc(r.banned_at_text||'-'))+td(esc(isXAIPool()?r.reset_at_text:autobanResetText(r)))+td(esc(isXAIPool()?(Number(r.seconds_remaining)>=0?duration(r.seconds_remaining):'需处理'):autobanRemainingText(r)),'num')+
-    td(isXAIPool()?fmt(r.last_status_code||0):pct(r.primary_used_percent),'num')+td(isXAIPool()?esc(xaiStateLabel(r.state)):pct(r.secondary_used_percent),'num')+'</tr>').join('') || '<tr><td colspan="9" class="muted">'+(isXAIPool()?'当前没有 xAI 异常账号':'当前没有被自动禁用的 Codex 账号')+'</td></tr>';
+    td(isXAIPool()?fmt(r.last_status_code||0):pct(r.primary_used_percent),'num')+td(isXAIPool()?esc(xaiStateLabel(r.state)):pct(r.secondary_used_percent),'num')+'</tr>').join('') || '<tr><td colspan="9" class="muted">'+(isXAIPool()?'当前没有 xAI 异常账号':'当前没有认证异常的 Codex 账号')+'</td></tr>';
 }
 function costNote(r){return [r.legacy_usd?tr('旧版估算')+' '+money(r.legacy_usd):'',r.pending_requests?fmt(r.pending_requests)+' '+tr('笔待计价'):tr('已计价')].filter(Boolean).join(' · ')}
 function modelPriceCell(r){
@@ -3465,21 +3485,41 @@ function renderModels(target,rows){
  return '<tr>'+td('<span class="model-name"><b>'+esc(r.model)+'</b>'+alias+'</span>')+td(esc(r.provider))+td(fmt(r.requests),'num')+td(compact(r.total_tokens),'num')+td('<span class="model-name">'+(r.pending_requests===r.requests?'—':money(r.cost_usd))+'<small>'+esc(note)+'</small></span>','num')+td(modelPriceCell(r))+td(perfCell(r),'num')+td(compact(r.input_tokens),'num')+td(compact(r.output_tokens),'num')+td(compact(cacheTokens(r)),'num')+td(pct(cacheRate(r)),'num')+'</tr>'
  }).join('')||'<tr><td colspan="11" class="muted">'+esc(tr('暂无模型数据'))+'</td></tr>');
 }
+function recentSessionCredentials(rows){
+  const groups=new Map();
+  for(const row of rows){
+    const info=row.execution;
+    if(!info?.session_ref||!info.credential_ref)continue;
+    if(!groups.has(info.session_ref))groups.set(info.session_ref,new Set());
+    groups.get(info.session_ref).add(info.credential_ref);
+  }
+  return groups;
+}
 function renderRecent(target,rows,mode){
+  const sessions=mode==='codex'?recentSessionCredentials(rows):new Map();
   document.getElementById(target).innerHTML=rows.map(r=>{
     const who=mode==='provider'?firstText(r.provider,r.source,r.auth_index,'unknown'):firstText(r.auth_index,r.source,'unknown');
     const model=firstText(r.model,r.alias,'-');
     const cache=cacheTokens(r),cacheWrite=cacheWriteTokens(r);
-    const price=r.cost_available||Number(r.cost_usd||0)>0?'<span class="cost-pill">'+money(r.cost_usd)+'</span>':'<span class="cost-weak">缺价格</span>';
+    const price=r.cost_available||Number(r.cost_usd||0)>0?'<span class="cost-pill">'+money(r.cost_usd)+'</span>':'<span class="cost-weak">'+esc(billLabel(r.billing_status||'pending'))+'</span>';
     const statusClass=r.failed?'danger':((Number(r.status_code||200)>=400)?'warn':'ok');
     const detail=[tierText(r.service_tier),[billLabel(r.billing_status||'legacy'),r.price_detail].filter(Boolean).join(' · ')].filter(Boolean).join(' · ');
+    const info=r.execution||{};
+    const identity=[['客户端别名',info.alias],['路由模型',info.routed_model],['响应模型',info.response_model],['请求档位',info.requested_tier],['出站档位',info.outbound_tier],['响应档位',info.response_tier]].filter(pair=>pair[1]);
+    const measures=(info.measurements||[]).map(m=>[m.name,m.value==null?'—':String(m.value)+' '+(m.unit||'')]);
+    if(info.session_ref)identity.push(['宿主会话',info.session_ref]);
+    if(info.upstream_code)identity.push(['上游错误码',info.upstream_code]);
+    const crossed=sessions.get(info.session_ref)?.size>1;
+    const notice=crossed?'<span class="status-pill warn">'+esc(tr('本页同一会话使用多个凭据'))+'</span>':'';
+    const lines=identity.concat(measures);
+    const more=lines.length?'<details><summary>'+esc(tr('执行明细'))+'</summary>'+lines.map(([k,v])=>'<div>'+esc(tr(k))+' · '+esc(v)+'</div>').join('')+'</details>':'';
     const reasoning=r.reasoning_effort?('推理 '+r.reasoning_effort+' · '):'';
     return '<tr>'+
       td('<div class="recent-model"><div class="recent-primary"><span class="model-chip" title="'+esc(firstText(r.model,model))+'">'+esc(model)+'</span></div><span class="recent-sub" title="'+esc(who+' · '+(r.time||'-'))+'">'+esc(who)+' · '+esc(r.time||'-')+'</span></div>','recent-model')+
       td('<div class="recent-badges"><span class="latency-pill '+latencyTone(r.latency_ms)+'">'+fmtLatencyMs(r.latency_ms)+'</span><span class="latency-pill '+latencyTone(r.ttft_ms)+'">'+fmtLatencyMs(r.ttft_ms)+'</span></div><span class="token-sub">流 · '+esc(throughput(r))+'</span>')+
       td('<span class="token-main">'+fmt(r.input_tokens)+' / '+fmt(r.output_tokens)+'</span><span class="token-sub">缓存 ↓ '+compact(cache)+(cacheWrite?(' · 写入 ↑ '+compact(cacheWrite)):'')+(r.reasoning_tokens?(' · 推理 '+compact(r.reasoning_tokens)):'')+'</span>','num')+
       td(price,'num')+
-      td('<span class="detail-main">'+esc(detail)+'</span><span class="detail-sub">'+reasoning+'<span class="status-pill '+statusClass+'">'+esc(requestStatusText(r))+'</span></span>')+
+      td('<span class="detail-main">'+esc(detail)+'</span><span class="detail-sub">'+reasoning+'<span class="status-pill '+statusClass+'">'+esc(requestStatusText(r))+'</span></span>'+notice+more)+
     '</tr>';
   }).join('') || '<tr><td colspan="5" class="muted">暂无请求记录</td></tr>';
 }

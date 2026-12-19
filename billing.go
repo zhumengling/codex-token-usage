@@ -15,6 +15,9 @@ import (
 // The original tables remain readable by the previous plugin. The key is the
 // request id, or the minimum request id of a retained daily group.
 const billingSchema = `
+CREATE TABLE IF NOT EXISTS usage_execution_ids(execution_id TEXT PRIMARY KEY, requested_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS usage_execution_time ON usage_execution_ids(requested_at);
+CREATE TABLE IF NOT EXISTS usage_context(event_id INTEGER PRIMARY KEY, category TEXT NOT NULL, detail TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS legacy_catalog(id INTEGER PRIMARY KEY,prices BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS billing_epoch(started INTEGER NOT NULL,revision INTEGER NOT NULL);
 INSERT INTO billing_epoch SELECT unixepoch(),1 WHERE NOT EXISTS(SELECT 1 FROM billing_epoch);
@@ -152,13 +155,7 @@ func exactQuote(prices map[string]modelPrice, route, model string) (modelPrice, 
 	p, ok := resolveModelPrice(costTokenRow{Model: key, Provider: route}, prices)
 	// Bundled reference estimates have no confirmed effective date or source.
 	if ok && p.Publisher != "" && p.Publisher != route {
-		switch route {
-		case "openai", "anthropic", "gemini", "xai", "deepseek", "vertex":
-			return modelPrice{}, false
-		}
-		if p.Publisher == "openrouter" {
-			return modelPrice{}, false
-		}
+		return modelPrice{}, false
 	}
 	if ok && p.Source == "" {
 		return modelPrice{}, false
@@ -175,8 +172,30 @@ type chargeInput struct {
 
 func charge(p modelPrice, model string, input chargeInput) (string, float64) {
 	d := input.Detail
+	if p.Meter != nil && p.Meter.USD != nil {
+		for _, m := range d.Measurements {
+			if m.Name == p.Meter.Name && m.Unit == p.Meter.Unit && m.Value != nil && *m.Value >= 0 {
+				if *p.Meter.USD == 0 {
+					return "free", 0
+				}
+				amount := *m.Value * *p.Meter.USD
+				if !math.IsInf(amount, 0) && !math.IsNaN(amount) {
+					return "priced", amount
+				}
+			}
+		}
+		return "missing_usage", 0
+	}
 	row := costTokenRow{Model: model, Provider: input.Provider, ServiceTier: input.Tier, InputTokens: d.InputTokens, OutputTokens: d.OutputTokens, CachedTokens: d.CachedTokens, CacheReadTokens: d.CacheReadTokens, CacheCreationTokens: d.CacheCreationTokens, TotalTokens: input.Total}
 	tier := normalizeModelName(input.Tier)
+	if p.Source != "contract" {
+		switch tier {
+		case "", "default", "standard", "priority", "fast", "flex":
+		default:
+			// Public base rates cannot establish the price of a new or unresolved tier.
+			return "pending", 0
+		}
+	}
 	if tier == "priority" || tier == "fast" || tier == "flex" {
 		override := p.Priority
 		if tier == "flex" {
@@ -305,13 +324,22 @@ func versionAt(ctx context.Context, tx *sql.Tx, endpoint, model, route string, a
 	}
 	return v, err
 }
+
+// A named contract binding explicitly selects the reference publisher. Automatic
+// matches continue to require the current route's own quote.
+func boundPriceIdentity(prices map[string]modelPrice, route, binding string) (string, string) {
+	if p, ok := prices[binding]; ok && p.Publisher != "" {
+		return p.Publisher, binding
+	}
+	return route, binding
+}
 func chooseVersion(ctx context.Context, tx *sql.Tx, endpoint, model, route string, at, observed int64, prices map[string]modelPrice) (rateVersion, error) {
 	rule, err := versionAt(ctx, tx, endpoint, model, "", at, true)
 	if err == nil {
 		if rule.Binding == "" {
 			return rule, nil
 		}
-		model = rule.Binding
+		route, model = boundPriceIdentity(prices, route, rule.Binding)
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return rateVersion{}, err
 	}
@@ -363,6 +391,12 @@ func recordBilling(ctx context.Context, tx *sql.Tx, id int64, rec usageRecord, t
 		}
 	}
 	route := billingRoute(base, rec.Provider)
+	if isCodexAPIKeyUsageRecord(rec) && base != "" && route == "openai" {
+		u, e := url.Parse(base)
+		if e != nil || !(strings.EqualFold(u.Hostname(), "api.openai.com") || strings.EqualFold(u.Hostname(), "chatgpt.com")) {
+			route = normalizeModelName(endpoint)
+		}
+	}
 	model := normalizeModelName(rec.Model)
 	input := chargeInput{At: at, Provider: rec.Provider, Tier: rec.ServiceTier, Detail: rec.Detail, Total: total}
 	return writeBill(ctx, tx, id, endpoint, model, route, at, epoch, input, readModelPricesFromFile())

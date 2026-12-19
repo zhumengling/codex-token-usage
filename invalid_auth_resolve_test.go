@@ -187,7 +187,7 @@ INSERT INTO invalid_auths (
 			if active != test.wantActive {
 				t.Fatalf("active=%d, want %d", active, test.wantActive)
 			}
-			if test.wantActive == 0 && globalSchedulerState.needsDatabase("codex", false) {
+			if test.wantActive == 0 && globalSchedulerState.needsDatabase("codex") {
 				t.Fatal("resolved 401 remained in scheduler restriction state")
 			}
 			_, statErr := os.Stat(path)
@@ -250,7 +250,7 @@ INSERT INTO invalid_auths (
 	if active != 0 {
 		t.Fatalf("runtime active=%d, want 0", active)
 	}
-	if globalSchedulerState.needsDatabase("codex", false) {
+	if globalSchedulerState.needsDatabase("codex") {
 		t.Fatal("resolved runtime 401 remained in scheduler restriction state")
 	}
 	if listCalls < 2 {

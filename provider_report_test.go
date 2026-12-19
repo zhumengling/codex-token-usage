@@ -128,7 +128,7 @@ func TestUsageHandleDistinguishesWriteAndStateFailures(t *testing.T) {
 	}
 	call := func(wantCode string) {
 		t.Helper()
-		raw, err := handleMethod("usage.handle", []byte(`{"provider":"codex","model":"fixture","detail":{"total_tokens":1}}`))
+		raw, err := handleMethod("usage.handle", []byte(`{"provider":"codex","model":"fixture","AuthID":"fixture-account","detail":{"total_tokens":1}}`))
 		var result envelope
 		if err != nil || json.Unmarshal(raw, &result) != nil || (wantCode == "" && !result.OK) ||
 			(wantCode != "" && (result.OK || result.Error == nil || result.Error.Code != wantCode)) {
@@ -138,7 +138,7 @@ func TestUsageHandleDistinguishesWriteAndStateFailures(t *testing.T) {
 	exec(`CREATE TRIGGER reject_fixture BEFORE INSERT ON usage_events BEGIN SELECT RAISE(ABORT, 'fixture insert rejection'); END`)
 	call("usage_write_failed")
 	exec(`DROP TRIGGER reject_fixture`)
-	exec(`DROP TABLE account_protection_reservations`)
+	exec(`DROP TABLE invalid_auths`)
 	call("")
 	var rows int
 	status := globalStore.ingestion.status()

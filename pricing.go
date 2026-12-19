@@ -14,6 +14,7 @@ import (
 )
 
 type modelPrice struct {
+	Meter                       *meterPrice `json:",omitempty"`
 	Schedule                    string
 	Publisher                   string
 	InputMissing, OutputMissing bool
@@ -777,7 +778,7 @@ func displayModelPrice(ctx context.Context, db *sql.DB, row *modelRow, endpoint 
 	}
 	model := row.Model
 	if binding != "" {
-		model = binding
+		route, model = boundPriceIdentity(readModelPricesFromFile(), route, binding)
 	}
 	p, ok := exactQuote(readModelPricesFromFile(), route, model)
 	if ok && p.Effective > time.Now().Unix() {
@@ -791,9 +792,9 @@ func displayModelPrice(ctx context.Context, db *sql.DB, row *modelRow, endpoint 
 	}
 	row.PriceStatus = "pending"
 	if ok {
-		row.Rates = &modelRates{Schedule: p.Schedule, Media: len(p.Media) > 0, Input: p.Prompt, Output: p.Completion, CacheRead: effectiveCacheReadPrice(p)}
+		row.Rates = &modelRates{Schedule: p.Schedule, Media: len(p.Media) > 0 || p.Meter != nil, Input: p.Prompt, Output: p.Completion, CacheRead: effectiveCacheReadPrice(p)}
 		row.PriceStatus = "priced"
-		if p.Prompt == 0 && p.Completion == 0 && len(p.Media) == 0 {
+		if p.Prompt == 0 && p.Completion == 0 && len(p.Media) == 0 && (p.Meter == nil || p.Meter.USD != nil && *p.Meter.USD == 0) {
 			row.PriceStatus = "free"
 		}
 	}

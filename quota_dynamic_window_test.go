@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"net/http"
 	"testing"
 	"time"
 )
@@ -34,59 +33,6 @@ func TestQuotaWindowLabelDoesNotInferMissingWindow(t *testing.T) {
 	}
 	if got := quotaWindowLabel(quotaWindowSnapshot{}); got != "window" {
 		t.Fatalf("unknown quota window label=%q, want window", got)
-	}
-}
-
-func TestClassifyCodexBanUsesDynamicWindowMetadata(t *testing.T) {
-	now := int64(1700000000)
-	primaryReset := now + 2*24*60*60
-	secondaryReset := now + 30*24*60*60
-	primaryPct, secondaryPct := 100.0, 100.0
-	reset, window, reason := classifyCodexBan(map[string][]string{
-		"x-codex-primary-limit-window-seconds":   {"172800"},
-		"x-codex-secondary-limit-window-seconds": {"2592000"},
-	}, &primaryPct, &primaryReset, &secondaryPct, &secondaryReset, now)
-	if reset != secondaryReset || window != "month" || reason != "primary and secondary windows are full" {
-		t.Fatalf("dynamic ban=%d/%q/%q, want %d/month/full", reset, window, reason, secondaryReset)
-	}
-}
-
-func TestClassifyCodexBanAcceptsLegacyMinutesMetadata(t *testing.T) {
-	now := int64(1700000000)
-	resetAt := now + 5*60*60
-	pct := 100.0
-	reset, window, _ := classifyCodexBan(map[string][]string{"x-codex-primary-window-minutes": {"300"}}, &pct, &resetAt, nil, nil, now)
-	if reset != resetAt || window != "5h" {
-		t.Fatalf("legacy minutes metadata=%d/%q, want %d/5h", reset, window, resetAt)
-	}
-}
-
-func TestClassifyCodexBanRetryAfterFallbackDoesNotInventFiveHours(t *testing.T) {
-	now := int64(1700000000)
-	reset, window, reason := classifyCodexBan(map[string][]string{"retry-after": {"42"}}, nil, nil, nil, nil, now)
-	if reset != now+42 || window != "rate_limit" || reason != "fallback: retry-after header" {
-		t.Fatalf("retry-after fallback=%d/%q/%q, want %d/rate_limit/fallback", reset, window, reason, now+42)
-	}
-}
-
-func TestCodexBanWithoutWindowMetadataIsUnknown(t *testing.T) {
-	now := int64(1700000000)
-	resetAt := now + 3600
-	pct := 100.0
-	reset, window, _ := classifyCodexBan(nil, &pct, &resetAt, nil, nil, now)
-	if reset != resetAt || window != "window" {
-		t.Fatalf("missing metadata=%d/%q, want %d/window", reset, window, resetAt)
-	}
-	if isReleasable429Autoban(autobanRow{Window: window, LastStatusCode: http.StatusTooManyRequests}) == false {
-		t.Fatal("unknown dynamic quota window should remain releasable as a 429 ban")
-	}
-}
-
-func TestClassifyCodexBanWithoutResetUsesShortCooldown(t *testing.T) {
-	now := int64(1700000000)
-	reset, window, reason := classifyCodexBan(nil, nil, nil, nil, nil, now)
-	if reset != now+10*60 || window != "rate_limit" || reason != "fallback: quota window metadata unavailable" {
-		t.Fatalf("missing reset fallback=%d/%q/%q, want %d/rate_limit/cooldown", reset, window, reason, now+10*60)
 	}
 }
 

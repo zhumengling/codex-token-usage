@@ -48,17 +48,26 @@ func loadLegacyCatalog(ctx context.Context, db *sql.DB) (map[string]modelPrice, 
 	return prices, nil
 }
 
+type meterPrice struct {
+	Name string   `json:"name"`
+	Unit string   `json:"unit"`
+	USD  *float64 `json:"usd"`
+}
 type priceRuleInput struct {
-	Effective string   `json:"effective_from"`
-	Input     *float64 `json:"input"`
-	Output    *float64 `json:"output"`
-	Cache     *float64 `json:"cache_read"`
-	Binding   string   `json:"binding"`
+	Meter     *meterPrice `json:"meter,omitempty"`
+	Effective string      `json:"effective_from"`
+	Input     *float64    `json:"input"`
+	Output    *float64    `json:"output"`
+	Cache     *float64    `json:"cache_read"`
+	Binding   string      `json:"binding"`
 }
 
 func (r priceRuleInput) valid() bool {
 	if parseRateDate(r.Effective) <= 0 || len(r.Binding) > 256 {
 		return false
+	}
+	if m := r.Meter; m != nil {
+		return r.Binding == "" && r.Input == nil && r.Output == nil && r.Cache == nil && strings.Contains(m.Name, ":") && len(m.Name) <= 192 && strings.TrimSpace(m.Unit) != "" && len(m.Unit) <= 64 && m.USD != nil && *m.USD >= 0 && *m.USD <= 1e9 && !math.IsNaN(*m.USD) && !math.IsInf(*m.USD, 0)
 	}
 	if r.Binding != "" {
 		return r.Input == nil && r.Output == nil && r.Cache == nil
@@ -118,7 +127,7 @@ func handleModelPrice(req managementRequest) managementResponse {
 		if !editable || len(req.Body) > 4096 || json.Unmarshal(req.Body, &rule) != nil || !rule.valid() {
 			return failure(400, "invalid_contract_or_binding")
 		}
-		price := modelPrice{Source: "contract", Effective: parseRateDate(rule.Effective)}
+		price := modelPrice{Source: "contract", Meter: rule.Meter, Effective: parseRateDate(rule.Effective)}
 		if rule.Input != nil {
 			price.Prompt, price.Completion = *rule.Input, *rule.Output
 			if rule.Cache != nil {
@@ -137,6 +146,13 @@ func handleModelPrice(req managementRequest) managementResponse {
 			saved, _ := json.Marshal(v.Price)
 			if e != nil || string(saved) != string(raw) || v.Binding != normalizeModelName(rule.Binding) {
 				return failure(409, "effective_date_already_used")
+			}
+			if firstQuery(req.Query, "preview", "") == "1" {
+				count, e := previewBackfill(ctx, tx, endpoint, model, price.Effective)
+				if e != nil {
+					return failure(503, "preview_failed")
+				}
+				return jsonResponse(200, map[string]any{"effective_from": rule.Effective, "backfill_requests": count})
 			}
 			_, err = tx.ExecContext(ctx, "UPDATE billing_epoch SET revision=revision+1")
 		}
@@ -168,7 +184,7 @@ func handleModelPrice(req managementRequest) managementResponse {
 		return failure(503, "price_history_unavailable")
 	}
 	history := []rateVersion{}
-	rows, err := tx.QueryContext(ctx, `SELECT id,starts,price,binding FROM rate_versions WHERE (endpoint=? AND model=?) OR (endpoint='' AND route=? AND (model=? OR model IN (SELECT binding FROM rate_versions WHERE endpoint=? AND model=?))) ORDER BY starts DESC,id DESC`, endpoint, model, route, model, endpoint, model)
+	rows, err := tx.QueryContext(ctx, `SELECT id,starts,price,binding FROM rate_versions WHERE (endpoint=? AND model=?) OR (endpoint='' AND ((route=? AND model=?) OR (model IN (SELECT binding FROM rate_versions WHERE endpoint=? AND model=?) AND id IN (SELECT rate FROM usage_bill WHERE endpoint=? AND model=?)))) ORDER BY starts DESC,id DESC`, endpoint, model, route, model, endpoint, model, endpoint, model)
 	if err != nil {
 		return failure(503, "price_history_unavailable")
 	}
@@ -293,4 +309,45 @@ func previousPriceCatalog() map[string]modelPrice {
 		prices[normalizeModelName(k)] = p
 	}
 	return prices
+}
+
+// Evaluate the same dated contract and charge logic as the writer. The caller
+// rolls back both the proposed contract and any catalog versions it resolved.
+func previewBackfill(ctx context.Context, tx *sql.Tx, endpoint, model string, start int64) (int, error) {
+	var epoch int64
+	if err := tx.QueryRowContext(ctx, "SELECT started FROM billing_epoch").Scan(&epoch); err != nil {
+		return 0, err
+	}
+	prices := readModelPricesFromFile()
+	rows, err := tx.QueryContext(ctx, `SELECT at,route,measurement FROM usage_bill WHERE endpoint=? AND model=? AND at>=?
+ AND at<coalesce((SELECT min(starts) FROM rate_versions WHERE endpoint=? AND model=? AND contract=1 AND starts>?),9223372036854775807)
+ AND status IN ('missing_usage','pending')`, endpoint, model, start, endpoint, model, start)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var count int
+	for rows.Next() {
+		var at int64
+		var route, raw string
+		var input chargeInput
+		if err := rows.Scan(&at, &route, &raw); err != nil {
+			return 0, err
+		}
+		if err := json.Unmarshal([]byte(raw), &input); err != nil {
+			return 0, err
+		}
+		v, err := chooseVersion(ctx, tx, endpoint, model, route, at, catalogObserved(epoch), prices)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		input.At = at
+		if status, _ := charge(v.Price, model, input); settled(status) {
+			count++
+		}
+	}
+	return count, rows.Err()
 }

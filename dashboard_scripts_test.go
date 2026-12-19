@@ -121,7 +121,7 @@ func TestXAIStateCardsOpenManagementViews(t *testing.T) {
 		"function xaiManagementRows(states)",
 		"xai?'xAI 401 失效账号':'管理 401 失效账号'",
 		"xai?'xAI 权限拒绝账号':'管理 402 工作区失效账号'",
-		"xai?'xAI 429 状态':'管理 429 禁用账号'",
+		"xai?'xAI 429 状态':'CPA 冷却详情'",
 		"function manageXAIStateRows(rows,prefix,confirmText,runningText)",
 		"function releaseXAIStateRows(rows,confirmText,runningText)",
 		"managementXAIStateResolveApi",

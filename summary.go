@@ -57,9 +57,6 @@ type storeRevision struct {
 	QuotaMaxID        int64
 	InvalidActive     int64
 	InvalidMaxChanged int64
-	BanActive         int64
-	BanMaxChanged     int64
-	NextBanResetAt    int64
 	XAIStateActive    int64
 	XAIStateChanged   int64
 	NextXAIResetAt    int64
@@ -782,14 +779,6 @@ FROM xai_account_states
 WHERE active=1`).Scan(&r.XAIStateActive, &r.XAIStateChanged, &r.NextXAIResetAt); err != nil {
 		return storeRevision{}, err
 	}
-	if err := db.QueryRowContext(ctx, `
-SELECT COUNT(*),
-  COALESCE(MAX(CASE WHEN released_at > banned_at THEN released_at ELSE banned_at END),0),
-  COALESCE(MIN(CASE WHEN active=1 THEN reset_at END),0)
-FROM autoban_bans
-WHERE active=1 OR released_at > 0`).Scan(&r.BanActive, &r.BanMaxChanged, &r.NextBanResetAt); err != nil {
-		return storeRevision{}, err
-	}
 	var billRevision string
 	if err := db.QueryRowContext(ctx, "SELECT revision FROM billing_epoch").Scan(&billRevision); err != nil {
 		return storeRevision{}, err
@@ -800,7 +789,6 @@ WHERE active=1 OR released_at > 0`).Scan(&r.BanActive, &r.BanMaxChanged, &r.Next
 		"u:" + strconv.FormatInt(r.UsageMaxID, 10),
 		"q:" + strconv.FormatInt(r.QuotaMaxID, 10),
 		"i:" + strconv.FormatInt(r.InvalidActive, 10) + ":" + strconv.FormatInt(r.InvalidMaxChanged, 10),
-		"b:" + strconv.FormatInt(r.BanActive, 10) + ":" + strconv.FormatInt(r.BanMaxChanged, 10) + ":" + strconv.FormatInt(r.NextBanResetAt, 10),
 		"x:" + strconv.FormatInt(r.XAIStateActive, 10) + ":" + strconv.FormatInt(r.XAIStateChanged, 10) + ":" + strconv.FormatInt(r.NextXAIResetAt, 10),
 		"a:" + r.AuthFilesRevision,
 		"p:" + readProviderInventory().revision,
@@ -917,9 +905,6 @@ func (s *store) summaryOnce(ctx context.Context, window string, limit int) (map[
 	hostAuthInventoryAuthoritative := hostAuthInventoryErr == nil
 	accounts = mergeConfiguredAccounts(accounts, configuredAccounts)
 	accounts = filterCurrentConfiguredAccounts(accounts, configuredAccounts, authDirReadable)
-	if globalAccountProtection.enabled() {
-		applyAccountProtectionState(ctx, db, accounts)
-	}
 	var xaiAccounts []accountRow
 	if xaiHasUsage {
 		xaiAccounts, err = queryAccounts(ctx, db, since, limit, "xai")
@@ -1074,12 +1059,7 @@ func (s *store) summaryOnce(ctx context.Context, window string, limit int) (map[
 			return nil, err
 		}
 	}
-	autobans, err := queryActiveAutobans(ctx, db, now)
-	if err != nil {
-		return nil, err
-	}
-	autobans = filterMissingAutobanRows(autobans, configuredAccounts, authDirReadable)
-	autobans = mergeEffectiveAutobans(autobans, invalidAuths)
+	autobans := mergeEffectiveAutobans(nil, invalidAuths)
 	applyAccountQuotaToAutobans(autobans, accounts)
 	diagnostics := buildDiagnostics(ctx, db, path, accounts, providers, unauthorizedInvalidAuths, autobans, externalUseAlerts)
 	result := map[string]any{
@@ -1118,43 +1098,12 @@ func (s *store) summaryOnce(ctx context.Context, window string, limit int) (map[
 		"forbidden_auths":             forbiddenInvalidAuths,
 		"workspace_deactivated_auths": workspaceDeactivatedAuths,
 		"external_use_alerts":         externalUseAlerts,
-		"quota_trigger":               globalQuotaTrigger.status(),
 		"quota_trigger_runs":          triggerRuns,
 		"model_prices":                globalModelPriceUpdater.status(),
 		"diagnostics":                 diagnostics,
 	}
 	result["alerts"] = buildAlerts(result)
 	return result, nil
-}
-
-func filterMissingAutobanRows(rows []autobanRow, configured []configuredAccount, authDirReadable bool) []autobanRow {
-	if !authDirReadable || len(rows) == 0 {
-		return rows
-	}
-	aliases := configuredAliasSet(configured)
-	strictAliases := configuredStrictAliasSet(configured)
-	out := rows[:0]
-	for _, row := range rows {
-		cleanupAliases := fileBackedCleanupAliases(row.AuthID, row.AuthIndex, row.Source, row.AuthFile)
-		if len(cleanupAliases) > 0 {
-			if aliasesContainAny(strictAliases, cleanupAliases...) {
-				out = append(out, row)
-			}
-			continue
-		}
-		rowStrictAliases := strictAuthStateAliasesForValues(row.AuthID, row.AuthIndex, row.Source, row.AuthFile)
-		if len(rowStrictAliases) > 0 {
-			if aliasesContainAny(strictAliases, rowStrictAliases...) {
-				out = append(out, row)
-			}
-			continue
-		}
-		if !fileBackedAuthState(row.AuthID, row.AuthIndex, row.Source, row.AuthFile) || aliasesContainAny(aliases, row.AuthID, row.AuthIndex, row.Source, row.AuthFile) {
-			out = append(out, row)
-			continue
-		}
-	}
-	return out
 }
 
 func filterMissingInvalidAuthRows(rows []invalidAuthRow, configured []configuredAccount, authDirReadable bool) []invalidAuthRow {
@@ -1298,12 +1247,6 @@ type accountRow struct {
 	XAIStateResetAtText             string   `json:"xai_state_reset_at_text,omitempty"`
 	XAIStateSecondsRemaining        int64    `json:"xai_state_seconds_remaining,omitempty"`
 	XAILastStatusCode               int      `json:"xai_last_status_code,omitempty"`
-	ProtectionPlan                  string   `json:"protection_plan,omitempty"`
-	ProtectionInFlight              int      `json:"protection_in_flight,omitempty"`
-	ProtectionConcurrencyLimit      int      `json:"protection_concurrency_limit,omitempty"`
-	ProtectionWindowTokens          int64    `json:"protection_window_tokens,omitempty"`
-	ProtectionTokenLimit            int64    `json:"protection_token_limit,omitempty"`
-	ProtectionTokenDemoted          bool     `json:"protection_token_demoted,omitempty"`
 	Requests                        int64    `json:"requests"`
 	Failed                          int64    `json:"failed"`
 	RateLimited                     int64    `json:"rate_limited"`
@@ -1541,30 +1484,32 @@ type trendPoint struct {
 }
 
 type recentRow struct {
-	BillingStatus       string  `json:"billing_status"`
-	Time                string  `json:"time"`
-	Provider            string  `json:"provider"`
-	AuthIndex           string  `json:"auth_index"`
-	Source              string  `json:"source"`
-	Model               string  `json:"model"`
-	Alias               string  `json:"alias"`
-	ReasoningEffort     string  `json:"reasoning_effort"`
-	ServiceTier         string  `json:"service_tier"`
-	LatencyMs           int64   `json:"latency_ms"`
-	TTFTMs              int64   `json:"ttft_ms"`
-	StatusCode          int     `json:"status_code"`
-	Failed              bool    `json:"failed"`
-	TotalTokens         int64   `json:"total_tokens"`
-	InputTokens         int64   `json:"input_tokens"`
-	OutputTokens        int64   `json:"output_tokens"`
-	ReasoningTokens     int64   `json:"reasoning_tokens"`
-	CachedTokens        int64   `json:"cached_tokens"`
-	CacheReadTokens     int64   `json:"cache_read_tokens"`
-	CacheCreationTokens int64   `json:"cache_creation_tokens"`
-	CostUSD             float64 `json:"cost_usd"`
-	CostAvailable       bool    `json:"cost_available"`
-	UnpricedTokens      int64   `json:"unpriced_tokens,omitempty"`
-	PriceDetail         string  `json:"price_detail,omitempty"`
+	Execution           *executionDetail `json:"execution,omitempty"`
+	FailureCategory     string           `json:"failure_category,omitempty"`
+	BillingStatus       string           `json:"billing_status"`
+	Time                string           `json:"time"`
+	Provider            string           `json:"provider"`
+	AuthIndex           string           `json:"auth_index"`
+	Source              string           `json:"source"`
+	Model               string           `json:"model"`
+	Alias               string           `json:"alias"`
+	ReasoningEffort     string           `json:"reasoning_effort"`
+	ServiceTier         string           `json:"service_tier"`
+	LatencyMs           int64            `json:"latency_ms"`
+	TTFTMs              int64            `json:"ttft_ms"`
+	StatusCode          int              `json:"status_code"`
+	Failed              bool             `json:"failed"`
+	TotalTokens         int64            `json:"total_tokens"`
+	InputTokens         int64            `json:"input_tokens"`
+	OutputTokens        int64            `json:"output_tokens"`
+	ReasoningTokens     int64            `json:"reasoning_tokens"`
+	CachedTokens        int64            `json:"cached_tokens"`
+	CacheReadTokens     int64            `json:"cache_read_tokens"`
+	CacheCreationTokens int64            `json:"cache_creation_tokens"`
+	CostUSD             float64          `json:"cost_usd"`
+	CostAvailable       bool             `json:"cost_available"`
+	UnpricedTokens      int64            `json:"unpriced_tokens,omitempty"`
+	PriceDetail         string           `json:"price_detail,omitempty"`
 }
 
 type autobanRow struct {
@@ -2321,6 +2266,21 @@ func accountIdentityAliases(identity accountIdentity) []string {
 	)
 }
 
+func aliasesOverlap(left, right []string) bool {
+	set := make(map[string]struct{}, len(left))
+	for _, value := range left {
+		if value = normalizeAccountAlias(value); value != "" {
+			set[value] = struct{}{}
+		}
+	}
+	for _, value := range right {
+		if _, ok := set[normalizeAccountAlias(value)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func normalizeAccountAliases(values ...string) []string {
 	seen := make(map[string]bool, len(values)*3)
 	out := make([]string, 0, len(values)*3)
@@ -2455,7 +2415,7 @@ ORDER BY observed_at DESC, id DESC`
 		if current, exists := out[accountIndex]; !exists {
 			out[accountIndex] = snapshot
 		} else if current.Source == "usage" && snapshot.Source == "trigger" && snapshot.Presence != quotaWindowUnknown {
-			// A normal request may be newer than the scheduled probe, but usage_events
+			// A normal request may be newer than the quota snapshot, but usage_events
 			// do not carry window presence/duration. Keep its freshest percentage/reset
 			// while borrowing the probe's authoritative window shape. An explicit
 			// absent probe clears the old usage snapshot so a removed 5h/month window
@@ -3322,7 +3282,7 @@ func applyLatestQuotaSnapshots(ctx context.Context, db *sql.DB, accounts []accou
 func queryRecentQuotaTriggerRuns(ctx context.Context, db *sql.DB, limit int) ([]quotaTriggerAccountStatus, error) {
 	rows, err := db.QueryContext(ctx, `
 SELECT auth_id, auth_index, source, auth_file, auth_file_mtime, mode, status, http_status, error, finished_at
-FROM quota_trigger_runs
+FROM quota_trigger_runs WHERE mode='manual'
 ORDER BY finished_at DESC, id DESC
 LIMIT ?`, limit)
 	if err != nil {

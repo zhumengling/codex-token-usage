@@ -1,26 +1,49 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+
+	"gopkg.in/yaml.v3"
 )
 
 type cpaSchedulerStrategy string
 
 const (
 	cpaSchedulerRoundRobin cpaSchedulerStrategy = "round-robin"
+	cpaSchedulerWeighted   cpaSchedulerStrategy = "weighted-round-robin"
 	cpaSchedulerFillFirst  cpaSchedulerStrategy = "fill-first"
 )
 
 // schedulerRotationManager mirrors CPA's built-in round-robin behavior for
-// requests the plugin must handle itself after applying bans or protection.
+// requests the plugin must handle itself after filtering restricted accounts on older hosts.
 // CPA builds scheduler candidates from a map, so their incoming slice order is
 // not a usable rotation order.
 type schedulerRotationManager struct {
-	mu      sync.Mutex
-	cursors map[string]uint64
+	mu       sync.Mutex
+	cursors  map[string]uint64
+	weighted map[string]map[string]int64
+}
+
+var hostSupportsExclusion atomic.Bool
+
+func delegateFiltered(all, available []schedulerAuthCandidate) schedulerPickResponse {
+	keep := make(map[string]bool, len(available))
+	for _, c := range available {
+		keep[c.ID] = true
+	}
+	var result schedulerPickResponse
+	for _, c := range all {
+		if !keep[c.ID] {
+			result.ExcludeCandidates = append(result.ExcludeCandidates, c.ID)
+		}
+	}
+	return result
 }
 
 var globalSchedulerRotation schedulerRotationManager
@@ -73,49 +96,33 @@ func currentCPASchedulerStrategy() cpaSchedulerStrategy {
 }
 
 func parseCPASchedulerStrategy(raw string) cpaSchedulerStrategy {
-	routingIndent := -1
-	for _, line := range strings.Split(raw, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		indent := len(line) - len(strings.TrimLeft(line, " \t"))
-		key, value, ok := strings.Cut(trimmed, ":")
-		if !ok {
-			continue
-		}
-		key = strings.ToLower(strings.TrimSpace(key))
-		value = strings.TrimSpace(value)
-		if i := strings.Index(value, " #"); i >= 0 {
-			value = strings.TrimSpace(value[:i])
-		}
-		value = strings.Trim(value, `"'`)
-		if routingIndent < 0 {
-			if key == "routing" {
-				routingIndent = indent
-				if value != "" {
-					return normalizeCPASchedulerStrategy(value)
-				}
-				continue
-			}
-			if key == "routing.strategy" || key == "routing_strategy" {
-				return normalizeCPASchedulerStrategy(value)
-			}
-			continue
-		}
-		if indent <= routingIndent {
-			break
-		}
-		if key == "strategy" {
-			return normalizeCPASchedulerStrategy(value)
+	var config struct {
+		Routing yaml.Node `yaml:"routing"`
+		Flat    string    `yaml:"routing.strategy"`
+		Legacy  string    `yaml:"routing_strategy"`
+	}
+	if err := yaml.Unmarshal([]byte(raw), &config); err != nil {
+		return cpaSchedulerRoundRobin
+	}
+	if config.Routing.Kind == yaml.ScalarNode {
+		return normalizeCPASchedulerStrategy(config.Routing.Value)
+	}
+	var routing struct {
+		Strategy string `yaml:"strategy"`
+	}
+	if config.Routing.Kind != 0 {
+		if err := config.Routing.Decode(&routing); err != nil {
+			return cpaSchedulerRoundRobin
 		}
 	}
-	return cpaSchedulerRoundRobin
+	return normalizeCPASchedulerStrategy(firstNonEmptyString(routing.Strategy, config.Flat, config.Legacy))
 }
 
 func normalizeCPASchedulerStrategy(value string) cpaSchedulerStrategy {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "fill-first", "fill_first", "fillfirst", "fill":
+	case "weighted-round-robin", "weightedroundrobin", "wrr":
+		return cpaSchedulerWeighted
+	case "fill-first", "fill_first", "fillfirst", "fill", "ff":
 		return cpaSchedulerFillFirst
 	case "round-robin", "round_robin", "roundrobin", "round":
 		return cpaSchedulerRoundRobin
@@ -159,6 +166,9 @@ func (m *schedulerRotationManager) pick(key string, candidates []schedulerAuthCa
 }
 
 func pickSchedulerCandidateByStrategy(rotationKey string, strategy cpaSchedulerStrategy, candidates []schedulerAuthCandidate) schedulerAuthCandidate {
+	if strategy == cpaSchedulerWeighted {
+		return globalSchedulerRotation.pickWeighted(rotationKey, candidates)
+	}
 	if normalizeCPASchedulerStrategy(string(strategy)) == cpaSchedulerFillFirst {
 		ordered := highestPrioritySchedulerCandidates(candidates)
 		if len(ordered) == 0 {
@@ -172,6 +182,7 @@ func pickSchedulerCandidateByStrategy(rotationKey string, strategy cpaSchedulerS
 func (m *schedulerRotationManager) reset() {
 	m.mu.Lock()
 	m.cursors = nil
+	m.weighted = nil
 	m.mu.Unlock()
 }
 
@@ -195,4 +206,53 @@ func highestPrioritySchedulerCandidates(candidates []schedulerAuthCandidate) []s
 		return ordered[i].ID < ordered[j].ID
 	})
 	return ordered
+}
+
+func candidateWeight(c schedulerAuthCandidate) int64 {
+	raw := strings.TrimSpace(c.Attributes["weight"])
+	if raw == "" && c.Metadata["weight"] != nil {
+		raw = fmt.Sprint(c.Metadata["weight"])
+	}
+	if raw == "" {
+		return 1
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 0 || n > 1000000 {
+		return 0
+	}
+	return n
+}
+
+// Older hosts require the plugin to choose a credential after filtering.
+func (m *schedulerRotationManager) pickWeighted(key string, candidates []schedulerAuthCandidate) schedulerAuthCandidate {
+	ordered := highestPrioritySchedulerCandidates(candidates)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.weighted == nil {
+		m.weighted = make(map[string]map[string]int64)
+	}
+	if len(m.weighted) >= 10000 && m.weighted[key] == nil {
+		clear(m.weighted)
+	}
+	old := m.weighted[key]
+	next := make(map[string]int64, len(ordered))
+	var best schedulerAuthCandidate
+	var total, high int64
+	for _, c := range ordered {
+		w := candidateWeight(c)
+		if w <= 0 {
+			continue
+		}
+		next[c.ID] = old[c.ID] + w
+		total += w
+		if best.ID == "" || next[c.ID] > high {
+			best = c
+			high = next[c.ID]
+		}
+	}
+	if best.ID != "" {
+		next[best.ID] -= total
+	}
+	m.weighted[key] = next
+	return best
 }

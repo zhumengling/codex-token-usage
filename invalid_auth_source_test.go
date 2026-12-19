@@ -122,8 +122,8 @@ func TestRuntimeInvalidAuthDoesNotAffectSameEmailSibling(t *testing.T) {
 	if !candidateMatchesInvalidAuth(runtimeCandidate, []invalidAuthRow{invalid}) {
 		t.Fatal("scheduler did not block the exact runtime identity")
 	}
-	available, filtered, filteredCount, _, matchedInvalids := filterCodexSchedulerCandidates(
-		[]schedulerAuthCandidate{physicalCandidate, runtimeCandidate}, nil, []invalidAuthRow{invalid},
+	available, filtered, filteredCount, matchedInvalids := filterCodexSchedulerCandidates(
+		[]schedulerAuthCandidate{physicalCandidate, runtimeCandidate}, []invalidAuthRow{invalid},
 	)
 	if !filtered || filteredCount != 1 || len(available) != 1 || available[0].ID != "file-id" || len(matchedInvalids) != 1 {
 		t.Fatalf("scheduler filter result available=%+v filtered=%v count=%d matched=%v", available, filtered, filteredCount, matchedInvalids)
@@ -273,12 +273,12 @@ INSERT INTO invalid_auths (
 	if len(invalids) != 2105 {
 		t.Fatalf("active invalid auth count = %d, want 2105", len(invalids))
 	}
-	available, filtered, filteredCount, _, matched := filterCodexSchedulerCandidates([]schedulerAuthCandidate{{
+	available, filtered, filteredCount, matched := filterCodexSchedulerCandidates([]schedulerAuthCandidate{{
 		ID: "target-id", Provider: "codex", Attributes: map[string]string{
 			"auth_index": "target.json",
 			"auth_file":  "target.json",
 		},
-	}}, nil, invalids)
+	}}, invalids)
 	matchedTarget := false
 	for index := range matched {
 		if index >= 0 && index < len(invalids) && invalids[index].AuthID == "target-id" {

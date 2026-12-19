@@ -85,7 +85,7 @@ func claudeQuotaTestHeaders(fiveHour, sevenDay string) map[string][]string {
 }
 
 func TestClaudeQuotaSamplerStoresOnlyChangesAndHeartbeats(t *testing.T) {
-	db := newProtectionTestDB(t)
+	db := newMemoryTestDB(t)
 	ctx := context.Background()
 	s := &claudeQuotaSampler{enabled: true}
 	count := func() int {
@@ -146,7 +146,7 @@ func TestClaudeQuotaSamplerStoresOnlyChangesAndHeartbeats(t *testing.T) {
 }
 
 func TestClaudeQuotaSamplerSurvivesClosedDatabase(t *testing.T) {
-	db := newProtectionTestDB(t)
+	db := newMemoryTestDB(t)
 	_ = db.Close()
 	s := &claudeQuotaSampler{enabled: true}
 	s.record(context.Background(), db, claudeQuotaTestRecord(time.Unix(1793480000, 0), claudeQuotaTestHeaders("0.25", "0.50")))
@@ -528,7 +528,7 @@ func TestClaudeQuotaFallsBackToRatioWithoutCrossings(t *testing.T) {
 }
 
 func TestComputeClaudeQuotaReportFromDatabase(t *testing.T) {
-	db := newProtectionTestDB(t)
+	db := newMemoryTestDB(t)
 	ctx := context.Background()
 	now := time.Unix(1793480000, 0)
 	for i, model := range []string{"model-a", "sonnet-test", "model-a"} {
@@ -593,7 +593,7 @@ VALUES (?, 'claude', 'model-a', 'apikey', 'sk-test', 1000, 1000000, 1000000, 200
 }
 
 func TestClaudeQuotaPricesRequestsAsBilled(t *testing.T) {
-	db := newProtectionTestDB(t)
+	db := newMemoryTestDB(t)
 	ctx := context.Background()
 	now := time.Unix(1793480000, 0)
 	insert := func(at time.Time) int64 {

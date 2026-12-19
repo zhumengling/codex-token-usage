@@ -26,7 +26,6 @@ type databaseDiagnostics struct {
 	SizeBytes            int64                `json:"size_bytes"`
 	UsageEvents          int64                `json:"usage_events"`
 	QuotaTriggerRuns     int64                `json:"quota_trigger_runs"`
-	AutobanRows          int64                `json:"autoban_rows"`
 	InvalidAuthRows      int64                `json:"invalid_auth_rows"`
 	LatestEventAt        string               `json:"latest_event_at,omitempty"`
 	LatestEventAgeSecs   int64                `json:"latest_event_age_seconds,omitempty"`
@@ -44,7 +43,6 @@ type authDiagnostics struct {
 	Disabled              int `json:"disabled"`
 	Expired               int `json:"expired"`
 	Invalid401            int `json:"invalid_401"`
-	Autoban429            int `json:"autoban_429"`
 	ExternalUseSuspected  int `json:"external_use_suspected"`
 	QuotaTriggerAvailable int `json:"quota_trigger_available"`
 }
@@ -126,15 +124,14 @@ type modelPriceDiagnostics struct {
 }
 
 type diagnosticsSummary struct {
-	Database     databaseDiagnostics      `json:"database"`
-	AuthFiles    authDiagnostics          `json:"auth_files"`
-	CodexAuth    xaiAuthSourceDiagnostics `json:"codex_auth"`
-	XAIAuth      xaiAuthSourceDiagnostics `json:"xai_auth"`
-	Scheduler    schedulerDiagnostics     `json:"scheduler"`
-	Providers    providerDiagnostics      `json:"providers"`
-	ModelPrices  modelPriceDiagnostics    `json:"model_prices"`
-	QuotaTrigger quotaTriggerState        `json:"quota_trigger"`
-	Retention    retentionState           `json:"retention"`
+	Database    databaseDiagnostics      `json:"database"`
+	AuthFiles   authDiagnostics          `json:"auth_files"`
+	CodexAuth   xaiAuthSourceDiagnostics `json:"codex_auth"`
+	XAIAuth     xaiAuthSourceDiagnostics `json:"xai_auth"`
+	Scheduler   schedulerDiagnostics     `json:"scheduler"`
+	Providers   providerDiagnostics      `json:"providers"`
+	ModelPrices modelPriceDiagnostics    `json:"model_prices"`
+	Retention   retentionState           `json:"retention"`
 }
 
 type dashboardAlert struct {
@@ -274,15 +271,14 @@ func execDelete(ctx context.Context, db *sql.DB, query string, cutoff int64) (in
 func buildDiagnostics(ctx context.Context, db *sql.DB, dbPath string, accounts []accountRow, providers []providerRow, invalidAuths []invalidAuthRow, autobans []autobanRow, externalAlerts []externalUseAlert) diagnosticsSummary {
 	priceState := globalModelPriceUpdater.status()
 	return diagnosticsSummary{
-		Database:     queryDatabaseDiagnostics(ctx, db, dbPath),
-		AuthFiles:    buildAuthDiagnostics(accounts, invalidAuths, autobans, externalAlerts),
-		CodexAuth:    globalCodexAuthSource.status(),
-		XAIAuth:      globalXAIAuthSource.status(),
-		Scheduler:    globalSchedulerDiagnostics.status(len(autobans)),
-		Providers:    buildProviderDiagnostics(providers),
-		ModelPrices:  buildModelPriceDiagnostics(priceState),
-		QuotaTrigger: globalQuotaTrigger.status(),
-		Retention:    globalRetentionCleaner.status(),
+		Database:    queryDatabaseDiagnostics(ctx, db, dbPath),
+		AuthFiles:   buildAuthDiagnostics(accounts, invalidAuths, externalAlerts),
+		CodexAuth:   globalCodexAuthSource.status(),
+		XAIAuth:     globalXAIAuthSource.status(),
+		Scheduler:   globalSchedulerDiagnostics.status(len(autobans)),
+		Providers:   buildProviderDiagnostics(providers),
+		ModelPrices: buildModelPriceDiagnostics(priceState),
+		Retention:   globalRetentionCleaner.status(),
 	}
 }
 
@@ -296,7 +292,6 @@ func queryDatabaseDiagnostics(ctx context.Context, db *sql.DB, path string) data
 		EarliestDetailAt: unixTime(queryMaxUnix(ctx, db, `SELECT COALESCE(MIN(requested_at),0) FROM usage_events`)),
 		UsageEvents:      queryCount(ctx, db, `SELECT COALESCE(SUM(request_count),0) FROM usage_reporting`),
 		QuotaTriggerRuns: queryCount(ctx, db, `SELECT COUNT(*) FROM quota_trigger_runs`),
-		AutobanRows:      queryCount(ctx, db, `SELECT COUNT(*) FROM autoban_bans`),
 		InvalidAuthRows:  queryCount(ctx, db, `SELECT COUNT(*) FROM invalid_auths`),
 	}
 	if ts := queryMaxUnix(ctx, db, `SELECT COALESCE(MAX(last_request_at),0) FROM usage_reporting`); ts > 0 {
@@ -332,7 +327,7 @@ func queryMaxUnix(ctx context.Context, db *sql.DB, query string) int64 {
 	return normalizeUnixSeconds(n)
 }
 
-func buildAuthDiagnostics(accounts []accountRow, invalidAuths []invalidAuthRow, autobans []autobanRow, externalAlerts []externalUseAlert) authDiagnostics {
+func buildAuthDiagnostics(accounts []accountRow, invalidAuths []invalidAuthRow, externalAlerts []externalUseAlert) authDiagnostics {
 	files := readConfiguredAuthFiles()
 	codexStatus := globalCodexAuthSource.status()
 	out := authDiagnostics{
@@ -340,7 +335,6 @@ func buildAuthDiagnostics(accounts []accountRow, invalidAuths []invalidAuthRow, 
 		Codex:                codexStatus.Accounts,
 		XAI:                  globalXAIAuthSource.status().Accounts,
 		Invalid401:           len(invalidAuths),
-		Autoban429:           count429Autobans(autobans),
 		ExternalUseSuspected: len(externalAlerts),
 	}
 	for _, file := range files {
@@ -371,19 +365,6 @@ func buildAuthDiagnostics(accounts []accountRow, invalidAuths []invalidAuthRow, 
 		}
 	}
 	return out
-}
-
-func count429Autobans(autobans []autobanRow) int {
-	count := 0
-	for _, ban := range autobans {
-		window := strings.TrimSpace(ban.Window)
-		if strings.EqualFold(window, "401") || strings.EqualFold(window, "402") || strings.EqualFold(window, "403") ||
-			ban.LastStatusCode == http.StatusUnauthorized || ban.LastStatusCode == http.StatusPaymentRequired || ban.LastStatusCode == http.StatusForbidden {
-			continue
-		}
-		count++
-	}
-	return count
 }
 
 func buildProviderDiagnostics(providers []providerRow) providerDiagnostics {
@@ -488,16 +469,6 @@ func buildAlerts(data map[string]any) []dashboardAlert {
 	if rows, ok := data["invalid_auths"].([]invalidAuthRow); ok {
 		for _, row := range rows {
 			alerts = append(alerts, dashboardAlert{ID: "invalid:" + firstNonEmptyString(row.AuthID, row.AuthIndex, row.Source), Severity: "critical", Type: "401", Scope: "account", Target: firstNonEmptyString(row.Source, row.AuthID, row.AuthIndex), Message: "账号 401 失效，已停止使用", Detail: row.Reason, CreatedAt: row.InvalidatedAtText, Active: row.Active})
-		}
-	}
-	if rows, ok := data["autobans"].([]autobanRow); ok {
-		for _, row := range rows {
-			window := strings.TrimSpace(row.Window)
-			if strings.EqualFold(window, "401") || strings.EqualFold(window, "402") || strings.EqualFold(window, "403") ||
-				row.LastStatusCode == http.StatusUnauthorized || row.LastStatusCode == http.StatusPaymentRequired || row.LastStatusCode == http.StatusForbidden {
-				continue
-			}
-			alerts = append(alerts, dashboardAlert{ID: "autoban:" + firstNonEmptyString(row.AuthID, row.AuthIndex, row.Source), Severity: "warning", Type: "429", Scope: "account", Target: firstNonEmptyString(row.Source, row.AuthID, row.AuthIndex), Message: "账号 429 自动禁用中", Detail: "恢复时间 " + row.ResetAtText, CreatedAt: row.BannedAtText, Active: row.Active})
 		}
 	}
 	if rows, ok := data["external_use_alerts"].([]externalUseAlert); ok {
@@ -759,8 +730,8 @@ func exportLogRecords(ctx context.Context, db *sql.DB, filters logExportFilter, 
 			code, _ := strconv.Atoi(status)
 			where = append(where, `status_code=?`)
 			args = append(args, code)
-		case "5xx":
-			where = append(where, `status_code >= 500`)
+		case "5xx", "unknown", "legacy_599", "after_first_token", "cancelled":
+			where = append(where, strings.TrimPrefix(recentFailureFilter(status), " AND "))
 		}
 	}
 	query := `
@@ -769,8 +740,8 @@ CASE WHEN ` + usageScopeSQL("codex") + ` THEN 'codex' WHEN ` + usageScopeSQL("xa
 ` + providerExpr + ` AS provider_key, provider,
 api_key, ` + publicUsageIdentitySQL("auth_id") + `, ` + publicUsageIdentitySQL("auth_index") + `, ` + publicUsageIdentitySQL("source") + `, model, alias, reasoning_effort, service_tier,
 latency_ms, ttft_ms, status_code, failed, input_tokens, output_tokens, reasoning_tokens,
-cached_tokens, cache_read_tokens, cache_creation_tokens, total_tokens,coalesce(b.status,'legacy'),coalesce(b.cost,0)
-FROM usage_events LEFT JOIN (SELECT event_id,status,cost FROM usage_bill) b ON b.event_id=id
+cached_tokens, cache_read_tokens, cache_creation_tokens, total_tokens,coalesce(b.status,'legacy'),coalesce(b.cost,0),coalesce(c.detail,''),coalesce(c.category,'')
+FROM usage_events LEFT JOIN (SELECT event_id,status,cost FROM usage_bill) b ON b.event_id=id LEFT JOIN usage_context c ON c.event_id=id
 WHERE ` + strings.Join(where, " AND ") + `
 ORDER BY requested_at DESC, id DESC
 LIMIT ?`
@@ -784,11 +755,11 @@ LIMIT ?`
 		"time", "scope", "provider", "account", "api_key", "auth_id", "auth_index", "source",
 		"model", "alias", "status_code", "failed", "input_tokens", "output_tokens", "cached_tokens",
 		"cache_read_tokens", "cache_creation_tokens", "reasoning_tokens", "total_tokens", "cost_usd",
-		"latency_ms", "ttft_ms", "output_tokens_per_second", "error_summary", "billing_status",
+		"latency_ms", "ttft_ms", "output_tokens_per_second", "error_summary", "billing_status", "failure_category", "routed_model", "response_model", "requested_tier", "outbound_tier", "response_tier", "after_first_token", "measurements",
 	}
 	out := []map[string]string{}
 	for rows.Next() {
-		var billStatus string
+		var billStatus, contextJSON, category string
 		var billCost float64
 		var ts int64
 		var scope, provider, rawProvider, apiKey, authID, authIndex, source, model, alias, reasoning, serviceTier string
@@ -796,7 +767,7 @@ LIMIT ?`
 		var status, failedInt int
 		if err := rows.Scan(
 			&ts, &scope, &provider, &rawProvider, &apiKey, &authID, &authIndex, &source, &model, &alias, &reasoning, &serviceTier,
-			&latency, &ttft, &status, &failedInt, &input, &output, &reasoningTokens, &cached, &cacheRead, &cacheCreation, &total, &billStatus, &billCost,
+			&latency, &ttft, &status, &failedInt, &input, &output, &reasoningTokens, &cached, &cacheRead, &cacheCreation, &total, &billStatus, &billCost, &contextJSON, &category,
 		); err != nil {
 			return nil, nil, err
 		}
@@ -832,12 +803,34 @@ LIMIT ?`
 		}
 		failed := failedInt != 0
 		errorSummary := ""
-		if failed || status >= 400 {
-			if status == 0 {
-				status = 599
-			}
-			errorSummary = "http " + strconv.Itoa(status)
+		if category == "" {
+			category = providerStatusCategory(status, failed)
 		}
+		if failed || status >= 400 {
+			errorSummary = category
+			if status > 0 {
+				errorSummary += " " + strconv.Itoa(status)
+			}
+		}
+		var info executionDetail
+		if contextJSON != "" {
+			if err = json.Unmarshal([]byte(contextJSON), &info); err != nil {
+				return nil, nil, err
+			}
+		}
+		afterFirst := ""
+		if contextJSON != "" {
+			afterFirst = strconv.FormatBool(info.AfterFirstToken)
+		}
+		metrics := ""
+		if len(info.Measurements) > 0 {
+			raw, err := json.Marshal(info.Measurements)
+			if err != nil {
+				return nil, nil, err
+			}
+			metrics = string(raw)
+		}
+
 		account := firstNonEmptyString(maskExportCredential(apiKey), safeExportLabel(firstNonEmptyString(authIndex, authID, source)))
 		if maskedAccountFilter && account != accountFilter {
 			continue
@@ -862,7 +855,8 @@ LIMIT ?`
 			"cache_creation_tokens": strconv.FormatInt(cacheCreation, 10),
 			"reasoning_tokens":      strconv.FormatInt(reasoningTokens, 10),
 			"total_tokens":          strconv.FormatInt(total, 10),
-			"billing_status":        billStatus, "cost_usd": cost,
+			"failure_category":      category, "routed_model": info.RoutedModel, "response_model": info.ResponseModel, "requested_tier": info.RequestedTier, "outbound_tier": info.OutboundTier, "response_tier": info.ResponseTier, "after_first_token": afterFirst, "measurements": metrics,
+			"billing_status": billStatus, "cost_usd": cost,
 			"latency_ms":               strconv.FormatInt(latency, 10),
 			"ttft_ms":                  strconv.FormatInt(ttft, 10),
 			"output_tokens_per_second": throughput,
