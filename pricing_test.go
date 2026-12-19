@@ -181,6 +181,45 @@ func TestPricesRespectUpstreamIdentity(t *testing.T) {
 	}
 }
 
+func TestPricesIgnoreReasoningEffortSuffix(t *testing.T) {
+	entries := map[string]map[string]any{
+		"gemini/gemini-4-carbon":    {"litellm_provider": "gemini", "input_cost_per_token": 2e-6, "output_cost_per_token": 10e-6},
+		"gemini/gemini-4-neon":      {"litellm_provider": "gemini", "input_cost_per_token": 3e-6, "output_cost_per_token": 15e-6},
+		"gemini/gemini-4-neon-high": {"litellm_provider": "gemini", "input_cost_per_token": 7e-6, "output_cost_per_token": 30e-6},
+		"gateway/gemini-4-carbon":   {"prompt": 9, "completion": 10},
+	}
+	prices := indexCatalogPrices(entries)
+	for _, tc := range []struct {
+		model, provider string
+		want            float64
+		ok              bool
+	}{
+		{"gemini-4-carbon", "antigravity", 2, true},
+		{"gemini-4-carbon-minimal", "antigravity", 2, true},
+		{"gemini-4-carbon-low", "antigravity", 2, true},
+		{"gemini-4-carbon-medium", "antigravity", 2, true},
+		{"gemini-4-carbon-high", "antigravity", 2, true},
+		{"gemini-4-carbon-xhigh", "antigravity", 2, true},
+		{"gemini/gemini-4-carbon-high", "antigravity", 2, true},
+		{"gemini-4-carbon-high", "gateway", 9, true},
+		{"gemini-4-neon-high", "antigravity", 7, true},
+		{"gemini-4-neon-low", "antigravity", 3, true},
+		{"gemini-4-carbon-high-low", "antigravity", 0, false},
+		{"gemini-4-carbon-turbo", "antigravity", 0, false},
+		{"-high", "antigravity", 0, false},
+	} {
+		got, ok := resolveModelPrice(costTokenRow{Model: tc.model, Provider: tc.provider}, prices)
+		if ok != tc.ok || math.Abs(got.Prompt-tc.want) > 1e-10 {
+			t.Fatalf("%s %s: got %v %v", tc.model, tc.provider, got, ok)
+		}
+	}
+	for _, route := range []string{"antigravity", "gemini"} {
+		if p, ok := exactQuote(prices, route, "gemini-4-carbon-xhigh"); !ok || p.Source != "gemini/gemini-4-carbon" {
+			t.Fatalf("%s quote: got %v %v", route, p, ok)
+		}
+	}
+}
+
 func TestReviewPriceUsesReportedModel(t *testing.T) {
 	ctx := context.Background()
 	store := newTestStore(t)

@@ -536,11 +536,32 @@ func resolveModelPrice(row costTokenRow, prices map[string]modelPrice) (modelPri
 	if key == "" {
 		return modelPrice{}, false
 	}
-	if price, ok := prices[normalizeModelName(row.Provider)+"/"+key]; ok {
+	provider := normalizeModelName(row.Provider)
+	lookup := func(name string) (modelPrice, bool) {
+		if price, ok := prices[provider+"/"+name]; ok {
+			return price, true
+		}
+		price, ok := prices[name]
+		return price, ok
+	}
+	if price, ok := lookup(key); ok {
 		return price, true
 	}
-	p, ok := prices[key]
-	return p, ok
+	// Reasoning effort is a request option, not a separate rate card. Catalog
+	// entries that carry the suffix were matched exactly above.
+	if base, ok := trimEffortSuffix(key); ok {
+		return lookup(base)
+	}
+	return modelPrice{}, false
+}
+
+func trimEffortSuffix(model string) (string, bool) {
+	for _, suffix := range []string{"-minimal", "-low", "-medium", "-high", "-xhigh"} {
+		if base := strings.TrimSuffix(model, suffix); base != model && base != "" && !strings.HasSuffix(base, "/") {
+			return base, true
+		}
+	}
+	return "", false
 }
 
 func normalizeModelName(value string) string {
